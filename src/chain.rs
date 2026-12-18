@@ -1,0 +1,175 @@
+//! The live effect chain: which shaders run, in which order, with which values.
+//!
+//! The chain owns every [`ShaderEffect`] it registers with [`Graphics`]. Any structural
+//! change (source, order, enabling, an edited shader) marks it dirty, and the next
+//! [`Chain::sync`] tears the old effects down and adds the new ones in order. Slider changes
+//! only re-upload parameter blocks.
+//!
+//! ```mermaid
+//! flowchart LR
+//!     scene[Painter demo scene] --> src{source}
+//!     src -->|None| f1[filter 1]
+//!     src -->|Some generator| gen[background shader] --> f1
+//!     f1 --> f2[filter 2] --> dots[...] --> window
+//! ```
+
+use game_toolkit::prelude::*;
+
+use crate::catalog::{CATALOG, ParamBlock, Shader};
+
+/// One filter in the chain.
+#[derive(Copy, Clone, Debug)]
+pub struct Layer {
+    /// Index into [`CATALOG`].
+    pub shader: usize,
+    /// Skipped when `false`, but kept in place.
+    pub enabled: bool,
+}
+
+/// Source, filters and per-shader state.
+pub struct Chain {
+    /// Background shader (index into [`CATALOG`]), or `None` for the painter demo scene.
+    pub source: Option<usize>,
+    /// Filters applied after the source, first to last.
+    pub filters: Vec<Layer>,
+    /// Current parameter block of every catalog shader, indexed like [`CATALOG`]. Kept while
+    /// a shader is out of the chain, so values survive swapping back and forth.
+    pub values: Vec<ParamBlock>,
+    /// WGSL that replaced a shader's built-in source after a successful edit, indexed like
+    /// [`CATALOG`].
+    edited: Vec<Option<String>>,
+    /// Effects currently registered with [`Graphics`]: catalog index and handle, in order.
+    live: Vec<(usize, PostEffectId)>,
+    /// `live` no longer matches `source` and `filters`.
+    dirty: bool,
+}
+
+impl Chain {
+    /// A chain with the first background running and every shader at its defaults.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            source: CATALOG.iter().position(|s| s.category.is_generator()),
+            filters: Vec::new(),
+            values: CATALOG.iter().map(Shader::defaults).collect(),
+            edited: vec![None; CATALOG.len()],
+            live: Vec::new(),
+            dirty: true,
+        }
+    }
+
+    /// The WGSL a shader currently runs: its edited source if any, else the built-in one.
+    #[must_use]
+    pub fn wgsl(&self, shader: usize) -> &str {
+        self.edited[shader]
+            .as_deref()
+            .unwrap_or(CATALOG[shader].wgsl)
+    }
+
+    /// Whether `shader` runs an edited source.
+    #[must_use]
+    pub fn is_edited(&self, shader: usize) -> bool {
+        self.edited[shader].is_some()
+    }
+
+    /// Replace a shader's source (`None` restores the built-in one) and rebuild.
+    pub fn set_wgsl(&mut self, shader: usize, wgsl: Option<String>) {
+        self.edited[shader] = wgsl;
+        self.dirty = true;
+    }
+
+    /// Whether `shader` is the source or one of the filters.
+    #[must_use]
+    pub fn contains(&self, shader: usize) -> bool {
+        self.source == Some(shader) || self.filters.iter().any(|l| l.shader == shader)
+    }
+
+    /// Show `shader` on its own: a background replaces the source and clears the filters; a
+    /// filter becomes the only filter over the current source.
+    pub fn solo(&mut self, shader: usize) {
+        if CATALOG[shader].category.is_generator() {
+            self.source = Some(shader);
+        }
+
+        self.filters.clear();
+        if !CATALOG[shader].category.is_generator() {
+            self.filters.push(Layer {
+                shader,
+                enabled: true,
+            });
+        }
+
+        self.dirty = true;
+    }
+
+    /// Append a filter to the end of the chain (a background becomes the source instead).
+    pub fn push(&mut self, shader: usize) {
+        if CATALOG[shader].category.is_generator() {
+            self.source = Some(shader);
+        } else {
+            self.filters.push(Layer {
+                shader,
+                enabled: true,
+            });
+        }
+
+        self.dirty = true;
+    }
+
+    /// Record that `source` or `filters` were edited in place.
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Bring the registered effects in line with the chain and upload this frame's
+    /// parameter blocks.
+    pub fn sync(&mut self, gfx: &mut Graphics) {
+        if self.dirty {
+            self.rebuild(gfx);
+        }
+
+        for &(shader, id) in &self.live {
+            if let Some(effect) = gfx.post_effect_mut::<ShaderEffect>(id) {
+                effect.set_params(&self.values[shader]);
+            }
+        }
+    }
+
+    /// Remove every live effect and register the source and enabled filters, in order.
+    fn rebuild(&mut self, gfx: &mut Graphics) {
+        for (_, id) in self.live.drain(..) {
+            gfx.remove_post_effect(id);
+        }
+
+        let order = self
+            .source
+            .into_iter()
+            .chain(self.filters.iter().filter(|l| l.enabled).map(|l| l.shader))
+            .collect::<Vec<_>>();
+        for shader in order {
+            let effect = build_effect(gfx, shader, self.wgsl(shader), &self.values[shader]);
+            self.live
+                .push((shader, gfx.add_post_effect(PostStage::Canvas, effect)));
+        }
+
+        self.dirty = false;
+    }
+}
+
+/// Compile `wgsl` as catalog shader `shader`, the way a game would: `with_params`, plus
+/// `with_history` when the shader reads the previous frame.
+#[must_use]
+pub fn build_effect(
+    gfx: &Graphics,
+    shader: usize,
+    wgsl: &str,
+    values: &ParamBlock,
+) -> ShaderEffect {
+    let entry = &CATALOG[shader];
+    let effect = ShaderEffect::with_params(gfx, entry.id, wgsl, values);
+    if entry.history {
+        effect.with_history()
+    } else {
+        effect
+    }
+}
