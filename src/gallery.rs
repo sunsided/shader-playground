@@ -8,10 +8,16 @@ mod theme;
 
 use game_toolkit::prelude::egui::{self, RichText};
 
+use crate::catalog::CATALOG;
 use crate::chain::Chain;
 use crate::editor::Editor;
+use crate::geometry::Shape;
 
 /// Everything the panels edit.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent UI flags, not a state machine"
+)]
 pub struct Gallery {
     /// The shaders that run.
     pub chain: Chain,
@@ -26,6 +32,12 @@ pub struct Gallery {
     /// Whether egui currently takes keyboard input (a text field has focus), so the game
     /// must not treat keys as shortcuts.
     pub typing: bool,
+    /// Whether the pointer is over or held by a panel, so the stage must not orbit.
+    pub pointer_busy: bool,
+    /// The mesh surface shaders are drawn on.
+    pub shape: Shape,
+    /// Turn the shape slowly while it is not dragged.
+    pub spin: bool,
     /// The theme has been installed on the egui context.
     themed: bool,
 }
@@ -43,6 +55,9 @@ impl Gallery {
             search: String::new(),
             visible: true,
             typing: false,
+            pointer_busy: false,
+            shape: Shape::default(),
+            spin: true,
             themed: false,
         };
         gallery.focus(focus);
@@ -53,6 +68,13 @@ impl Gallery {
     pub fn focus(&mut self, shader: usize) {
         self.focus = shader;
         self.editor.open(shader, &self.chain);
+    }
+
+    /// Switch to the shape `shader` is built for, if it has one; see [`Shape::preferred`].
+    pub fn prefer_shape(&mut self, shader: usize) {
+        if let Some(shape) = Shape::preferred(CATALOG[shader].id) {
+            self.shape = shape;
+        }
     }
 
     /// Build this frame's panels; `fps` is shown in the inspector.
@@ -70,6 +92,7 @@ impl Gallery {
             }
         });
         self.typing = ctx.egui_wants_keyboard_input();
+        self.pointer_busy = ctx.egui_wants_pointer_input() || ctx.is_pointer_over_egui();
     }
 
     /// The library and inspector side panels.

@@ -5,8 +5,12 @@
 //! [`Chain::sync`] tears the old effects down and adds the new ones in order. Slider changes
 //! only re-upload parameter blocks.
 //!
+//! A surface shader is not a post effect: it is drawn as a mesh material before the chain
+//! runs, so backgrounds composite behind it and filters apply on top.
+//!
 //! ```mermaid
 //! flowchart LR
+//!     mesh[surface on a mesh] --> src
 //!     scene[Painter demo scene] --> src{source}
 //!     src -->|None| f1[filter 1]
 //!     src -->|Some generator| gen[background shader] --> f1
@@ -32,6 +36,8 @@ pub struct Chain {
     pub source: Option<usize>,
     /// Filters applied after the source, first to last.
     pub filters: Vec<Layer>,
+    /// Surface shader drawn on the inspector's shape (index into [`CATALOG`]), if any.
+    pub surface: Option<usize>,
     /// Current parameter block of every catalog shader, indexed like [`CATALOG`]. Kept while
     /// a shader is out of the chain, so values survive swapping back and forth.
     pub values: Vec<ParamBlock>,
@@ -51,6 +57,7 @@ impl Chain {
         Self {
             source: CATALOG.iter().position(|s| s.category.is_generator()),
             filters: Vec::new(),
+            surface: None,
             values: CATALOG.iter().map(Shader::defaults).collect(),
             edited: vec![None; CATALOG.len()],
             live: Vec::new(),
@@ -78,34 +85,35 @@ impl Chain {
         self.dirty = true;
     }
 
-    /// Whether `shader` is the source or one of the filters.
+    /// Whether `shader` is the source, the surface or one of the filters.
     #[must_use]
     pub fn contains(&self, shader: usize) -> bool {
-        self.source == Some(shader) || self.filters.iter().any(|l| l.shader == shader)
+        self.source == Some(shader)
+            || self.surface == Some(shader)
+            || self.filters.iter().any(|l| l.shader == shader)
     }
 
-    /// Show `shader` on its own: a background replaces the source and clears the filters; a
-    /// filter becomes the only filter over the current source.
+    /// Show `shader` on its own: a background replaces the source and drops the surface; a
+    /// surface replaces the surface over the current source; a filter becomes the only
+    /// filter. Filters are cleared in every case.
     pub fn solo(&mut self, shader: usize) {
-        if CATALOG[shader].category.is_generator() {
-            self.source = Some(shader);
-        }
-
+        let category = CATALOG[shader].category;
         self.filters.clear();
-        if !CATALOG[shader].category.is_generator() {
-            self.filters.push(Layer {
-                shader,
-                enabled: true,
-            });
+        if category.is_generator() {
+            self.surface = None;
         }
 
-        self.dirty = true;
+        self.push(shader);
     }
 
-    /// Append a filter to the end of the chain (a background becomes the source instead).
+    /// Add `shader` to the chain: a background becomes the source, a surface the surface, a
+    /// filter is appended.
     pub fn push(&mut self, shader: usize) {
-        if CATALOG[shader].category.is_generator() {
+        let category = CATALOG[shader].category;
+        if category.is_generator() {
             self.source = Some(shader);
+        } else if category.is_surface() {
+            self.surface = Some(shader);
         } else {
             self.filters.push(Layer {
                 shader,

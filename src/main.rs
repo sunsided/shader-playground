@@ -12,7 +12,9 @@ mod catalog;
 mod chain;
 mod editor;
 mod gallery;
+mod geometry;
 mod scene;
+mod showcase;
 mod tour;
 
 use game_toolkit::prelude::*;
@@ -25,6 +27,8 @@ struct App {
     ui: Ui,
     /// Panels, chain and editor.
     gallery: Gallery,
+    /// Shapes, camera and materials for surface shaders.
+    showcase: showcase::Showcase,
     /// Smoothed frames per second for the inspector.
     fps: f32,
     /// Catalog tour started with `--shots` or `?tour`.
@@ -33,11 +37,18 @@ struct App {
 
 impl Game for App {
     fn init(ctx: &mut Context) -> Result<Self> {
+        let tour = tour::Tour::from_args();
+        let mut showcase = showcase::Showcase::new(&mut ctx.gfx);
+        if let Some(distance) = tour.as_ref().and_then(|t| t.distance) {
+            showcase.set_distance(distance);
+        }
+
         Ok(Self {
             ui: Ui::new(&ctx.gfx)?,
             gallery: Gallery::new(),
+            showcase,
             fps: 60.0,
-            tour: tour::Tour::from_args(),
+            tour,
         })
     }
 
@@ -53,6 +64,15 @@ impl Game for App {
             tour.step(ctx, &mut self.gallery);
         }
 
+        let orbit = showcase::Orbit {
+            pointer_free: !self.gallery.pointer_busy,
+            spin: self.gallery.spin,
+            dt,
+        };
+        self.showcase
+            .update_camera(&mut ctx.gfx, &ctx.input, &orbit);
+        self.showcase.couple(&mut self.gallery.chain);
+
         self.gallery
             .editor
             .update(&ctx.gfx, &mut self.gallery.chain);
@@ -61,8 +81,23 @@ impl Game for App {
     }
 
     fn render(&mut self, ctx: &mut Context, frame: &mut Frame) {
-        let view = scene_view(ctx, self.gallery.chain.source.is_some());
-        scene::draw(&mut frame.painter(&mut ctx.gfx), view);
+        let chain = &self.gallery.chain;
+        let surface = chain
+            .surface
+            .map(|s| (s, self.showcase.material(&mut ctx.gfx, s, chain.wgsl(s))));
+        let view = scene_view(ctx, chain.source.is_some());
+        let mut painter = frame.painter(&mut ctx.gfx);
+        match surface {
+            Some((shader, material)) => {
+                scene::backdrop(&mut painter, view);
+                let values = &chain.values[shader];
+                self.showcase
+                    .draw(&mut painter, self.gallery.shape, material, values);
+            }
+            None => scene::draw(&mut painter, view),
+        }
+
+        drop(painter);
 
         let (gallery, fps) = (&mut self.gallery, self.fps);
         self.ui
@@ -122,6 +157,8 @@ fn main() -> Result<()> {
         // Web: render into index.html's canvas, sized by its CSS (the whole page).
         canvas_id: Some("game".into()),
         web_css_size: true,
+        // Surface shaders draw meshes, which need a depth buffer.
+        depth_format: Some(wgpu::TextureFormat::Depth32Float),
         web_preload: Some(Vec::new()),
         backends: backends(),
         // Browsers on dual-GPU laptops often give a black canvas for the high-performance

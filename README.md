@@ -4,12 +4,27 @@ A browsable, tweakable gallery of WGSL shaders built on
 [game-toolkit](https://game-toolkit.dev/). Every shader is a plain
 `ShaderEffect` body, so what you see here drops into a game unchanged.
 
-- **11 backgrounds:** synthwave, nebula, aurora, ray-marched metaballs,
+- **16 backgrounds:** synthwave, nebula, aurora, ray-marched metaballs,
   hyperspace, neon Voronoi cells, fire, hex tunnel, caustics, digital rain,
-  plasma.
-- **13 post effects:** lens, glow, old film, toon, retro dither, halftone,
+  plasma, a black hole with gravitational lensing, volumetric clouds, a
+  Mandelbulb, an ocean, and a full sky (time of day, up to three suns, moons
+  with real phases, stars, Milky Way).
+- **18 post effects:** lens, glow, old film, toon, retro dither, halftone,
   painterly (Kuwahara), underwater, shockwave, glitch, feedback, colour grade,
-  thermal.
+  thermal, kaleidoscope, tilt-shift, rainy window, frosted glass, lake
+  reflection.
+- **14 surfaces** (mesh materials): hologram, planet, galaxy in glass, lava,
+  dissolve, force field, iridescent chrome, soap bubble, neon wireframe,
+  vertex-displaced blob, seeing stone, glass, underwater caustics, dichroic
+  glass.
+- **6 textures:** wine glass caustics on linen, gingham tablecloth, lace
+  curtain (vertex-animated), window with a parallax landscape, wood planks,
+  marble.
+- Surfaces and textures go on a pane, sphere, cube or torus. Drag the stage to
+  orbit, scroll to zoom.
+- Backgrounds with `yaw` and `pitch` sliders (sky, ocean, clouds, black hole,
+  Mandelbulb) follow the same orbit camera, the way a game feeds its camera
+  in. Drag to look around.
 - Click a card to view a shader on its own. Press `+` to stack filters. Reorder
   or disable them in the chain.
 - Sliders for every parameter. **Copy Rust** exports game-toolkit code with the
@@ -68,6 +83,14 @@ How a shader file is written:
 - Backgrounds draw *behind* the game: clear with alpha 0
   (`painter.clear([0.0; 4])`), and everything you draw stays on top
   (`over_scene` in each generator).
+- Surfaces and textures are `MaterialDesc` bodies, compiled after the
+  toolkit's `MATERIAL_WGSL`. They get up to four sliders per instance as
+  `in.params.xyzw` (`MeshInstance::with_params`) and need a depth buffer
+  (`AppConfig::depth_format`). The galaxy and the seeing stone march a unit
+  sphere around the mesh origin.
+- Post effects cannot see the scene behind a mesh, so screen-space glass
+  (rain, frost, lake) is a filter. The glass surfaces refract a built-in
+  studio instead.
 - `Feedback` needs `.with_history()`. Its history is the previous output of
   the whole stage, so filters after it feed back too.
 

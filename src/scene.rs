@@ -41,6 +41,17 @@ pub fn draw(painter: &mut Painter<'_>, view: View) {
     );
 }
 
+/// The clear behind a surface shader: transparent over a background shader, otherwise a
+/// deep blue-black that lets the material's light and rim read clearly.
+pub fn backdrop(painter: &mut Painter<'_>, view: View) {
+    let color = if view.foreground_only {
+        [0.0; 4]
+    } else {
+        [0.012, 0.014, 0.03, 1.0]
+    };
+    painter.clear(color);
+}
+
 /// Banded sunset gradient over the top two thirds.
 fn sky(painter: &mut Painter<'_>, view: View) {
     let bands: u16 = 24;

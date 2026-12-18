@@ -5,6 +5,7 @@ use game_toolkit::prelude::egui::{self, Key, Modifiers, RichText};
 use super::{Gallery, snippet, theme};
 use crate::catalog::CATALOG;
 use crate::editor::Status;
+use crate::geometry::Shape;
 
 /// Draw the inspector panel contents.
 pub fn show(ui: &mut egui::Ui, gallery: &mut Gallery, fps: f32) {
@@ -53,7 +54,18 @@ fn chain(ui: &mut egui::Ui, gallery: &mut Gallery) {
             gallery.chain.source = None;
             gallery.chain.mark_dirty();
         }
+
+        let has_camera = gallery
+            .chain
+            .source
+            .is_some_and(|s| CATALOG[s].params.iter().any(|p| p.name == "yaw"));
+        if has_camera && gallery.chain.surface.is_none() {
+            ui.checkbox(&mut gallery.spin, "spin").on_hover_text(
+                "Its yaw and pitch follow the camera: drag on the stage to look around",
+            );
+        }
     });
+    surface(ui, gallery);
 
     if gallery.chain.filters.is_empty() {
         ui.label(
@@ -103,6 +115,40 @@ fn chain(ui: &mut egui::Ui, gallery: &mut Gallery) {
     }
 
     apply_row(gallery, action);
+}
+
+/// The surface row: which material is on the stage, the shape it is drawn on, and spin.
+fn surface(ui: &mut egui::Ui, gallery: &mut Gallery) {
+    let Some(shader) = gallery.chain.surface else {
+        return;
+    };
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("surface").small().color(theme::MUTED));
+        if ui
+            .selectable_label(gallery.focus == shader, CATALOG[shader].name)
+            .clicked()
+        {
+            gallery.focus(shader);
+        }
+
+        if ui
+            .small_button("×")
+            .on_hover_text("Remove the surface")
+            .clicked()
+        {
+            gallery.chain.surface = None;
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("shape").small().color(theme::MUTED));
+        for shape in Shape::ALL {
+            ui.selectable_value(&mut gallery.shape, shape, shape.label());
+        }
+
+        ui.checkbox(&mut gallery.spin, "spin")
+            .on_hover_text("Drag on the stage to orbit, scroll to zoom");
+    });
 }
 
 /// A change requested from one filter row.

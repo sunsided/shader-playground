@@ -46,10 +46,12 @@ pub fn show(ui: &mut egui::Ui, gallery: &mut Gallery) {
     match pick {
         Some(Pick::Solo(index)) => {
             gallery.chain.solo(index);
+            gallery.prefer_shape(index);
             gallery.focus(index);
         }
         Some(Pick::Stack(index)) => {
             gallery.chain.push(index);
+            gallery.prefer_shape(index);
             gallery.focus(index);
         }
         None => {}
@@ -110,6 +112,8 @@ fn card(ui: &mut egui::Ui, index: usize, shader: &Shader, hot: bool) -> Option<P
     let mut pick = None;
     // A sensing scope under the card: widgets inside (the button) still win their clicks.
     let scope = ui.scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| {
+        // Selectable labels would take clicks on the text for selection, not the card.
+        ui.style_mut().interaction.selectable_labels = false;
         theme::card_frame(hot).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -119,15 +123,12 @@ fn card(ui: &mut egui::Ui, index: usize, shader: &Shader, hot: bool) -> Option<P
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let label = if shader.category.is_generator() {
-                        "»"
+                    let (label, tip) = if shader.category.is_generator() {
+                        ("»", "Use as background, keep the rest")
+                    } else if shader.category.is_surface() {
+                        ("»", "Put on the shape, keep the rest")
                     } else {
-                        "+"
-                    };
-                    let tip = if shader.category.is_generator() {
-                        "Use as background, keep filters"
-                    } else {
-                        "Add to the chain"
+                        ("+", "Add to the chain")
                     };
                     if ui.small_button(label).on_hover_text(tip).clicked() {
                         pick = Some(Pick::Stack(index));

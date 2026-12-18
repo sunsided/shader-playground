@@ -10,10 +10,19 @@
 //! Backgrounds composite under the game's drawing by its alpha: clear with alpha 0 and
 //! whatever the game draws stays on top of the shader.
 //!
+//! Surface and texture shaders (`shaders/surfaces/`, `shaders/textures/`) are mesh materials instead: a `MaterialDesc` body
+//! compiled after the toolkit's `MATERIAL_WGSL`. They have no parameter block; their up to
+//! [`MAX_SURFACE_PARAMS`] sliders arrive per instance as `in.params.x` to `.w`.
+//!
 //! [`ShaderEffect`]: game_toolkit::prelude::ShaderEffect
 
+use std::f32::consts::PI;
+
 /// Most `f32` parameters a shader may declare; the gallery uploads this many floats.
-pub const MAX_PARAMS: usize = 16;
+pub const MAX_PARAMS: usize = 32;
+
+/// Most parameters of a surface shader: the four floats of `MeshInstance::params`.
+pub const MAX_SURFACE_PARAMS: usize = 4;
 
 /// A shader's parameter block as the gallery uploads it: the first `params.len()`
 /// floats are the declared fields, the rest padding. 64 bytes, a valid uniform size.
@@ -32,11 +41,17 @@ pub enum Category {
     Distort,
     /// Changes colour only: grading and false colour.
     Color,
+    /// A mesh material, drawn on the shape picked in the inspector.
+    Surface,
+    /// A mesh material imitating a real-world material: cloth, wood, stone, windows.
+    Texture,
 }
 
 impl Category {
     /// Every category, in the order the gallery lists them.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
+        Self::Surface,
+        Self::Texture,
         Self::Background,
         Self::Lens,
         Self::Stylize,
@@ -53,6 +68,8 @@ impl Category {
             Self::Stylize => "Stylize",
             Self::Distort => "Distort",
             Self::Color => "Colour",
+            Self::Surface => "Surfaces",
+            Self::Texture => "Textures",
         }
     }
 
@@ -60,6 +77,23 @@ impl Category {
     #[must_use]
     pub fn is_generator(self) -> bool {
         self == Self::Background
+    }
+
+    /// Folder under `shaders/` holding this category's sources.
+    #[must_use]
+    pub fn dir(self) -> &'static str {
+        match self {
+            Self::Background => "generators",
+            Self::Lens | Self::Stylize | Self::Distort | Self::Color => "filters",
+            Self::Surface => "surfaces",
+            Self::Texture => "textures",
+        }
+    }
+
+    /// Whether shaders of this category are mesh materials rather than post effects.
+    #[must_use]
+    pub fn is_surface(self) -> bool {
+        matches!(self, Self::Surface | Self::Texture)
     }
 }
 
@@ -103,6 +137,8 @@ pub struct Shader {
     pub params: &'static [Param],
     /// Needs `ShaderEffect::with_history` (reads `history_tex`).
     pub history: bool,
+    /// Surface shaders only: blended see-through (`MaterialBlend::Transparent`).
+    pub transparent: bool,
 }
 
 impl Shader {
@@ -129,12 +165,376 @@ macro_rules! shader {
             wgsl: include_str!(concat!("../shaders/", $dir, "/", $id, ".wgsl")),
             params: &[$($param),*],
             history: false $(|| $history)?,
+            transparent: false,
         }
     };
 }
 
+/// Declares a mesh material [`Shader`] of `category` whose source is
+/// `shaders/<dir>/<id>.wgsl`; `transparent` makes it a see-through material.
+macro_rules! material {
+    ($category:ident, $dir:literal, $id:literal, $name:literal, $blurb:literal, [$($param:expr),* $(,)?] $(, $transparent:literal)?) => {
+        Shader {
+            name: $name,
+            id: $id,
+            category: Category::$category,
+            blurb: $blurb,
+            wgsl: include_str!(concat!("../shaders/", $dir, "/", $id, ".wgsl")),
+            params: &[$($param),*],
+            history: false,
+            transparent: false $(|| $transparent)?,
+        }
+    };
+}
+
+/// Declares a [`Category::Surface`] material from `shaders/surfaces/<id>.wgsl`.
+macro_rules! surface {
+    ($($rest:tt)*) => { material!(Surface, "surfaces", $($rest)*) };
+}
+
+/// Declares a [`Category::Texture`] material from `shaders/textures/<id>.wgsl`.
+macro_rules! texture {
+    ($($rest:tt)*) => { material!(Texture, "textures", $($rest)*) };
+}
+
 /// Every shader in the gallery, grouped by category.
 pub static CATALOG: &[Shader] = &[
+    surface!(
+        "hologram",
+        "Hologram",
+        "See-through scanlines, fresnel rim and glitch flicker.",
+        [
+            p("speed", 0.0, 4.0, 1.0),
+            p("lines", 10.0, 200.0, 80.0),
+            p("rim", 0.5, 6.0, 2.5),
+            p("flicker", 0.0, 1.0, 0.3)
+        ],
+        true
+    ),
+    surface!(
+        "planet",
+        "Planet",
+        "Continents, oceans, clouds, city lights, atmosphere.",
+        [
+            p("speed", 0.0, 4.0, 1.0),
+            p("sea_level", 0.3, 0.7, 0.5),
+            p("clouds", 0.0, 1.0, 0.5),
+            p("atmosphere", 0.0, 3.0, 1.2)
+        ]
+    ),
+    surface!(
+        "galaxy",
+        "Galaxy in glass",
+        "Ray-marched spiral galaxy inside a glass ball.",
+        [
+            p("speed", 0.0, 3.0, 0.5),
+            p("twist", 0.5, 6.0, 2.5),
+            p("brightness", 0.2, 4.0, 1.5),
+            p("dust", 0.0, 1.0, 0.6)
+        ]
+    ),
+    surface!(
+        "lava",
+        "Lava rock",
+        "Basalt plates split by pulsing molten cracks.",
+        [
+            p("speed", 0.0, 4.0, 1.0),
+            p("scale", 1.0, 8.0, 3.0),
+            p("width", 0.01, 0.2, 0.06),
+            p("heat", 0.0, 1.5, 0.9)
+        ]
+    ),
+    surface!(
+        "dissolve",
+        "Dissolve",
+        "Burns away along noise with a white-hot edge.",
+        [
+            p("speed", 0.0, 3.0, 1.0),
+            p("scale", 1.0, 10.0, 3.5),
+            p("edge", 0.01, 0.2, 0.06),
+            p("shine", 0.0, 2.0, 1.0)
+        ]
+    ),
+    surface!(
+        "forcefield",
+        "Force field",
+        "Energy shell with a cell lattice and impact ripples.",
+        [
+            p("speed", 0.0, 3.0, 1.0),
+            p("cells", 2.0, 16.0, 6.0),
+            p("impacts", 0.0, 2.0, 1.0),
+            p("rim", 0.5, 6.0, 2.5)
+        ],
+        true
+    ),
+    surface!(
+        "iridescent",
+        "Iridescent chrome",
+        "Studio-lit mirror with thin-film interference.",
+        [
+            p("thickness", 0.1, 2.0, 0.6),
+            p("film", 0.0, 1.0, 0.8),
+            p("light_speed", 0.0, 4.0, 1.0),
+            p("roughness", 0.0, 0.5, 0.06)
+        ]
+    ),
+    surface!(
+        "bubble",
+        "Soap bubble",
+        "Swirling, draining thin film; see-through.",
+        [
+            p("speed", 0.0, 3.0, 1.0),
+            p("thickness", 0.1, 2.0, 0.8),
+            p("opacity", 0.0, 1.0, 0.6),
+            p("drain", 0.0, 1.0, 0.7)
+        ],
+        true
+    ),
+    surface!(
+        "wireframe",
+        "Neon wireframe",
+        "Glowing quad edges with travelling pulses.",
+        [
+            p("speed", 0.0, 4.0, 1.0),
+            p("width", 0.5, 6.0, 1.5),
+            p("glow", 0.0, 3.0, 1.0),
+            p("hue", 0.0, 1.0, 0.55)
+        ]
+    ),
+    surface!(
+        "blob",
+        "Blob",
+        "Vertex stage displaces the mesh by flowing noise.",
+        [
+            p("speed", 0.0, 3.0, 1.0),
+            p("frequency", 0.5, 4.0, 1.6),
+            p("amplitude", 0.0, 0.6, 0.25),
+            p("hue", 0.0, 1.0, 0.8)
+        ]
+    ),
+    surface!(
+        "seeingstone",
+        "Seeing stone",
+        "Dark crystal orb with a fire storm inside.",
+        [
+            p("speed", 0.0, 3.0, 1.0),
+            p("smoke", 0.0, 3.0, 1.2),
+            p("fire", 0.0, 3.0, 1.0),
+            p("hue", 0.0, 1.0, 0.0)
+        ]
+    ),
+    surface!(
+        "glass",
+        "Glass",
+        "Fresnel reflection and dispersive refraction; see-through.",
+        [
+            p("ior", 1.0, 2.4, 1.5),
+            p("dispersion", 0.0, 1.0, 0.4),
+            p("tint", 0.0, 1.0, 0.2),
+            p("opacity", 0.0, 1.0, 0.15)
+        ],
+        true
+    ),
+    surface!(
+        "underwater",
+        "Underwater caustics",
+        "Rippling light threads projected from above.",
+        [
+            p("speed", 0.0, 4.0, 1.0),
+            p("scale", 0.5, 8.0, 3.0),
+            p("brightness", 0.0, 3.0, 1.2),
+            p("depth", 0.0, 1.0, 0.6)
+        ]
+    ),
+    surface!(
+        "dichroic",
+        "Dichroic glass",
+        "Each face its own coating; colours shift with angle.",
+        [
+            p("thickness", 0.1, 2.0, 0.5),
+            p("angle_shift", 0.0, 1.0, 0.7),
+            p("reflectivity", 0.0, 2.0, 1.0),
+            p("opacity", 0.0, 1.0, 0.35)
+        ],
+        true
+    ),
+    texture!(
+        "wineglass",
+        "Wine glass caustics",
+        "Red light focused by a glass of wine on linen. Pane.",
+        [
+            p("speed", 0.0, 3.0, 1.0),
+            p("wine", 0.0, 1.0, 0.85),
+            p("brightness", 0.0, 3.0, 1.2),
+            p("sun_angle", -PI, PI, 0.35)
+        ]
+    ),
+    texture!(
+        "tablecloth",
+        "Tablecloth",
+        "Woven gingham with threads, fuzz and folds.",
+        [
+            p("checks", 1.0, 12.0, 4.0),
+            p("hue", 0.0, 1.0, 0.0),
+            p("weave", 0.0, 1.0, 0.8),
+            p("folds", 0.0, 1.0, 0.5)
+        ]
+    ),
+    texture!(
+        "curtain",
+        "Lace curtain",
+        "Sheer lace swaying in folds, back-lit. Pane.",
+        [
+            p("wind", 0.0, 4.0, 1.0),
+            p("folds", 2.0, 20.0, 9.0),
+            p("lace", 1.0, 12.0, 4.0),
+            p("opacity", 0.0, 1.0, 0.8)
+        ],
+        true
+    ),
+    texture!(
+        "window",
+        "Window",
+        "Frame, muntins and a parallax landscape behind glass. Pane.",
+        [
+            p("daylight", 0.0, 1.0, 0.7),
+            p("panes", 1.0, 6.0, 2.0),
+            p("dirt", 0.0, 1.0, 0.4),
+            p("reflection", 0.0, 1.0, 0.6)
+        ]
+    ),
+    texture!(
+        "wood",
+        "Wood planks",
+        "Staggered planks with rings, knots, pores and varnish.",
+        [
+            p("planks", 2.0, 16.0, 6.0),
+            p("rings", 10.0, 120.0, 30.0),
+            p("tone", 0.0, 1.0, 0.35),
+            p("coat", 0.0, 2.0, 0.5)
+        ]
+    ),
+    texture!(
+        "marble",
+        "Marble",
+        "Solid veined stone, optionally gold-filled, polished.",
+        [
+            p("scale", 0.3, 4.0, 1.2),
+            p("turbulence", 0.0, 2.0, 1.0),
+            p("gold", 0.0, 1.0, 0.0),
+            p("polish", 0.0, 2.0, 1.0)
+        ]
+    ),
+    texture!(
+        "rock",
+        "Rock",
+        "Layered boulder stone with cracks and lichen.",
+        [
+            p("scale", 0.3, 4.0, 1.2),
+            p("strata", 0.0, 1.0, 0.5),
+            p("lichen", 0.0, 1.0, 0.35),
+            p("roughness", 0.0, 1.0, 0.6)
+        ]
+    ),
+    texture!(
+        "cobblestone",
+        "Cobblestones",
+        "Rounded setts in packed dirt joints.",
+        [
+            p("stones", 2.0, 16.0, 6.0),
+            p("rounding", 0.0, 1.0, 0.6),
+            p("moss", 0.0, 1.0, 0.3),
+            p("wetness", 0.0, 1.0, 0.2)
+        ]
+    ),
+    texture!(
+        "castlewall",
+        "Castle wall",
+        "Irregular weathered ashlar with deep mortar.",
+        [
+            p("rows", 2.0, 16.0, 6.0),
+            p("irregularity", 0.0, 1.0, 0.5),
+            p("weathering", 0.0, 1.0, 0.5),
+            p("moss", 0.0, 1.0, 0.3)
+        ]
+    ),
+    texture!(
+        "brick",
+        "Brick wall",
+        "Running bond, varied clay bricks, chipped, recessed mortar.",
+        [
+            p("rows", 4.0, 40.0, 16.0),
+            p("mortar", 0.0, 1.0, 0.4),
+            p("variation", 0.0, 1.0, 0.6),
+            p("wear", 0.0, 1.0, 0.4)
+        ]
+    ),
+    texture!(
+        "sand",
+        "Sand",
+        "Wind ripples, grains and glinting crystals.",
+        [
+            p("ripples", 1.0, 30.0, 10.0),
+            p("wind", -PI, PI, 0.4),
+            p("grain", 0.0, 1.0, 0.6),
+            p("sparkle", 0.0, 2.0, 1.0)
+        ]
+    ),
+    texture!(
+        "dirt",
+        "Dirt floor",
+        "Packed earth with pebbles, cracks and damp patches.",
+        [
+            p("scale", 0.5, 6.0, 2.0),
+            p("pebbles", 0.0, 1.0, 0.5),
+            p("cracks", 0.0, 1.0, 0.4),
+            p("moisture", 0.0, 1.0, 0.3)
+        ]
+    ),
+    texture!(
+        "clay",
+        "Clay wall",
+        "Adobe plaster with straw, cracks and flaking.",
+        [
+            p("scale", 0.5, 6.0, 2.0),
+            p("cracks", 0.0, 1.0, 0.5),
+            p("straw", 0.0, 1.0, 0.5),
+            p("tone", 0.0, 1.0, 0.4)
+        ]
+    ),
+    texture!(
+        "logcabin",
+        "Log cabin",
+        "Stacked round logs with chinking, weathered.",
+        [
+            p("logs", 3.0, 20.0, 8.0),
+            p("weathering", 0.0, 1.0, 0.6),
+            p("chinking", 0.0, 1.0, 0.5),
+            p("tone", 0.0, 1.0, 0.4)
+        ]
+    ),
+    texture!(
+        "clapboard",
+        "Clapboard siding",
+        "Overlapping boards, sun-bleached, peeling paint.",
+        [
+            p("boards", 4.0, 40.0, 14.0),
+            p("weathering", 0.0, 1.0, 0.6),
+            p("paint", 0.0, 1.0, 0.5),
+            p("hue", 0.0, 1.0, 0.55)
+        ]
+    ),
+    texture!(
+        "beam",
+        "Mine beam",
+        "Rough-hewn timber: adze marks, checks, grime.",
+        [
+            p("scale", 0.5, 4.0, 1.5),
+            p("grime", 0.0, 1.0, 0.5),
+            p("cracks", 0.0, 1.0, 0.5),
+            p("tone", 0.0, 1.0, 0.4)
+        ]
+    ),
     shader!(
         "generators",
         "synthwave",
@@ -276,6 +676,90 @@ pub static CATALOG: &[Shader] = &[
             p("scale", 1.0, 20.0, 6.0),
             p("hue", 0.0, 1.0, 0.0),
             p("contrast", 0.2, 3.0, 1.0)
+        ]
+    ),
+    shader!(
+        "generators",
+        "blackhole",
+        "Black hole",
+        Background,
+        "Ray-bent accretion disk, Doppler beaming, lensed stars.",
+        [
+            p("speed", 0.0, 4.0, 1.0),
+            p("disk", 0.0, 3.0, 1.0),
+            p("distance", 8.0, 30.0, 16.0),
+            p("yaw", -PI, PI, 0.0),
+            p("pitch", -1.5, 1.5, 0.12)
+        ]
+    ),
+    shader!(
+        "generators",
+        "clouds",
+        "Cloudscape",
+        Background,
+        "Volumetric clouds with self-shadowing over a sunset sky.",
+        [
+            p("speed", 0.0, 8.0, 1.0),
+            p("coverage", 0.0, 1.0, 0.55),
+            p("density", 0.2, 3.0, 1.0),
+            p("sun_height", 0.02, 1.0, 0.18),
+            p("yaw", -PI, PI, 0.0),
+            p("pitch", -1.5, 1.5, -0.34)
+        ]
+    ),
+    shader!(
+        "generators",
+        "mandelbulb",
+        "Mandelbulb",
+        Background,
+        "Ray-marched 3D fractal with orbit-trap colours.",
+        [
+            p("yaw", -PI, PI, 0.0),
+            p("pitch", -1.5, 1.5, 0.3),
+            p("power", 2.0, 12.0, 8.0),
+            p("glow", 0.0, 3.0, 1.0),
+            p("hue", 0.0, 1.0, 0.6)
+        ]
+    ),
+    shader!(
+        "generators",
+        "ocean",
+        "Ocean",
+        Background,
+        "Ray-marched waves with reflections, glitter and foam.",
+        [
+            p("speed", 0.0, 3.0, 1.0),
+            p("height", 0.2, 1.2, 0.6),
+            p("choppy", 1.0, 8.0, 4.0),
+            p("sun_height", 0.02, 0.8, 0.25),
+            p("yaw", -PI, PI, 0.0),
+            p("pitch", -1.5, 1.5, 0.09)
+        ]
+    ),
+    shader!(
+        "generators",
+        "sky",
+        "Sky",
+        Background,
+        "Day and night: suns, moons with real phases, stars, Milky Way.",
+        [
+            p("time_of_day", 0.0, 1.0, 0.7),
+            p("speed", 0.0, 10.0, 0.2),
+            p("suns", 1.0, 3.0, 1.0),
+            p("sun_size", 0.005, 0.08, 0.02),
+            p("moons", 0.0, 3.0, 1.0),
+            p("moon_age", 0.0, 1.0, 0.72),
+            p("moon_size", 0.01, 0.15, 0.05),
+            p("stars", 0.0, 1.0, 0.35),
+            p("milky_way", 0.0, 3.0, 1.0),
+            p("haze", 0.0, 1.0, 0.4),
+            p("twinkle", 0.0, 1.0, 0.5),
+            p("yaw", -PI, PI, 0.0),
+            p("pitch", -1.5, 1.5, -0.29),
+            p("star_size", 0.3, 4.0, 1.0),
+            p("sky_hue", -0.5, 0.5, 0.0),
+            p("sun_hue", -0.5, 0.5, 0.0),
+            p("atmosphere", 0.0, 3.0, 1.0)
         ]
     ),
     shader!(
@@ -422,6 +906,71 @@ pub static CATALOG: &[Shader] = &[
     ),
     shader!(
         "filters",
+        "kaleidoscope",
+        "Kaleidoscope",
+        Distort,
+        "Mirrored wedges turning around the centre.",
+        [
+            p("segments", 2.0, 16.0, 6.0),
+            p("speed", 0.0, 3.0, 1.0),
+            p("zoom", 0.3, 2.0, 0.8),
+            p("blend", 0.0, 1.0, 1.0)
+        ]
+    ),
+    shader!(
+        "filters",
+        "tiltshift",
+        "Tilt-shift",
+        Lens,
+        "Miniature look: a sharp band and blur around it.",
+        [
+            p("focus", 0.0, 1.0, 0.55),
+            p("band", 0.0, 0.6, 0.12),
+            p("blur", 0.0, 24.0, 10.0),
+            p("saturation", 0.5, 2.0, 1.35)
+        ]
+    ),
+    shader!(
+        "filters",
+        "rain",
+        "Rainy window",
+        Lens,
+        "Fogged glass; drops refract the scene and wipe trails.",
+        [
+            p("amount", 0.0, 1.0, 0.7),
+            p("speed", 0.0, 4.0, 1.0),
+            p("fog", 0.0, 1.0, 0.7),
+            p("refraction", 0.0, 3.0, 1.0)
+        ]
+    ),
+    shader!(
+        "filters",
+        "frost",
+        "Frosted glass",
+        Lens,
+        "Ice crystals grow from the edges, blurring the view.",
+        [
+            p("coverage", 0.0, 1.0, 0.55),
+            p("blur", 0.0, 24.0, 10.0),
+            p("scale", 2.0, 12.0, 5.0),
+            p("sparkle", 0.0, 2.0, 1.0)
+        ]
+    ),
+    shader!(
+        "filters",
+        "lake",
+        "Lake",
+        Distort,
+        "Water below a horizon mirrors whatever is above it.",
+        [
+            p("horizon", 0.3, 0.9, 0.62),
+            p("ripples", 0.0, 3.0, 1.0),
+            p("speed", 0.0, 4.0, 1.0),
+            p("darkness", 0.0, 1.0, 0.5)
+        ]
+    ),
+    shader!(
+        "filters",
         "grade",
         "Colour grade",
         Color,
@@ -457,7 +1006,7 @@ mod tests {
     /// Every declared slider exists in the WGSL, in order, and stays within the block.
     #[test]
     fn params_match_wgsl_structs() {
-        for shader in CATALOG {
+        for shader in CATALOG.iter().filter(|s| !s.category.is_surface()) {
             assert!(
                 shader.params.len() <= MAX_PARAMS,
                 "{}: too many params",
@@ -467,6 +1016,13 @@ mod tests {
                 .wgsl
                 .find("struct Params")
                 .unwrap_or_else(|| panic!("{}: no Params", shader.id));
+            let block = &shader.wgsl[cursor..];
+            let block = &block[..block.find("};").expect("Params is closed")];
+            assert!(
+                block.matches(": f32,").count() % 4 == 0,
+                "{}: Params must fill whole 16-byte rows (WebGL2); pad with `_padN: f32`",
+                shader.id
+            );
             for param in shader.params {
                 let field = format!("{}: f32", param.name);
                 let at = shader.wgsl[cursor..].find(&field).unwrap_or_else(|| {
@@ -479,6 +1035,38 @@ mod tests {
                 assert!(
                     param.min <= param.default && param.default <= param.max,
                     "{}.{}: default out of range",
+                    shader.id,
+                    param.name
+                );
+            }
+        }
+    }
+
+    /// Surface shaders use at most four sliders, each read as `in.params.<xyzw>`, and declare
+    /// no parameter block of their own.
+    #[test]
+    fn surface_params_are_instance_params() {
+        for shader in CATALOG.iter().filter(|s| s.category.is_surface()) {
+            assert!(
+                shader.params.len() <= MAX_SURFACE_PARAMS,
+                "{}: too many params",
+                shader.id
+            );
+            assert!(
+                !shader.wgsl.contains("@group("),
+                "{}: surfaces have no bind groups",
+                shader.id
+            );
+            for (param, lane) in shader.params.iter().zip(["x", "y", "z", "w"]) {
+                assert!(
+                    shader.wgsl.contains(&format!("params.{lane}")),
+                    "{}.{}: in.params.{lane} unused",
+                    shader.id,
+                    param.name
+                );
+                assert!(
+                    param.min <= param.default && param.default <= param.max,
+                    "{}.{}",
                     shader.id,
                     param.name
                 );

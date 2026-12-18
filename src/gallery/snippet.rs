@@ -5,10 +5,73 @@ use std::fmt::Write as _;
 
 use crate::catalog::{ParamBlock, Shader};
 
-/// Rust for a game using `shader` with `values`: the `#[repr(C)]` params struct, the
-/// `include_str!` and the `add_post_effect` call.
+/// Rust for a game using `shader` with `values`.
 #[must_use]
 pub fn rust(shader: &Shader, values: &ParamBlock) -> String {
+    if shader.category.is_surface() {
+        surface(shader, values)
+    } else {
+        effect(shader, values)
+    }
+}
+
+/// A surface shader: the `create_material` call and a `mesh_ex` draw carrying the slider
+/// values as instance params.
+fn surface(shader: &Shader, values: &ParamBlock) -> String {
+    let konst = shader.id.to_uppercase();
+    let lanes = (0..4)
+        .map(|i| match shader.params.get(i) {
+            Some(_) => format!("{:?}", values[i]),
+            None => "0.0".to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let names = shader
+        .params
+        .iter()
+        .map(|p| p.name)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let blend = if shader.transparent {
+        "\n    .with_blend(MaterialBlend::Transparent)"
+    } else {
+        ""
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "// Copy shaders/{}/{}.wgsl next to this file.",
+        shader.category.dir(),
+        shader.id
+    );
+    let _ = writeln!(
+        out,
+        "// Needs a depth buffer: AppConfig {{ depth_format: Some(wgpu::TextureFormat::Depth32Float), .. }}"
+    );
+    let _ = writeln!(
+        out,
+        "const {konst}_WGSL: &str = include_str!(\"{}.wgsl\");\n",
+        shader.id
+    );
+    let _ = writeln!(out, "// Once, in init:");
+    let _ = writeln!(
+        out,
+        "let material = ctx.gfx.create_material(&MaterialDesc::new(\"{}\", {konst}_WGSL){blend});\n",
+        shader.id
+    );
+    let _ = writeln!(out, "// Every frame; params are [{names}]:");
+    let _ = writeln!(
+        out,
+        "let instance = MeshInstance::new(model, [1.0; 4]).with_params([{lanes}]);"
+    );
+    let _ = writeln!(out, "painter.mesh_ex(mesh, instance, material);");
+    out
+}
+
+/// A post effect: the `#[repr(C)]` params struct, the `include_str!` and the
+/// `add_post_effect` call.
+fn effect(shader: &Shader, values: &ParamBlock) -> String {
     let ty = type_name(shader.id);
     let konst = shader.id.to_uppercase();
     let fields = shader.params.len();
@@ -16,11 +79,7 @@ pub fn rust(shader: &Shader, values: &ParamBlock) -> String {
     let pad = fields.next_multiple_of(4) - fields;
 
     let mut out = String::new();
-    let dir = if shader.category.is_generator() {
-        "generators"
-    } else {
-        "filters"
-    };
+    let dir = shader.category.dir();
     let _ = writeln!(
         out,
         "// Copy shaders/{dir}/{}.wgsl next to this file.",
@@ -108,7 +167,7 @@ mod tests {
     /// Padding brings every exported struct to a multiple of 16 bytes.
     #[test]
     fn exported_structs_are_padded() {
-        for shader in CATALOG {
+        for shader in CATALOG.iter().filter(|s| !s.category.is_surface()) {
             let code = rust(shader, &shader.defaults());
             let fields = shader.params.len()
                 + code

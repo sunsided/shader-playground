@@ -2,6 +2,10 @@
 //! reports an error in the panel instead of taking the device down, and the chain only
 //! switches to the new source once the GPU has accepted it.
 //!
+//! Post effects are probed by building a throwaway `ShaderEffect`. Surface materials cannot
+//! be removed once created, so they are probed by compiling `MATERIAL_WGSL` plus the edit as
+//! a bare shader module; the material itself is only created after that passed.
+//!
 //! Natively the scope resolves at once; in the browser WebGPU answers asynchronously, so the
 //! result is polled once per frame with a no-op waker.
 
@@ -11,6 +15,7 @@ use std::task::{Context as TaskContext, Poll, Waker};
 
 use game_toolkit::prelude::*;
 
+use crate::catalog::CATALOG;
 use crate::chain::{Chain, build_effect};
 
 /// The pending result of a validation error scope: `Some` holds the error.
@@ -82,15 +87,28 @@ impl Editor {
         self.poll(chain);
     }
 
-    /// Compile the buffer inside a validation error scope. The effect is only a probe and is
-    /// dropped; the chain builds its own once the scope comes back clean.
+    /// Compile the buffer inside a validation error scope. The probe is dropped; the chain or
+    /// the showcase builds the real thing once the scope comes back clean.
     fn start(&mut self, gfx: &Graphics, chain: &Chain) {
         let Some(shader) = self.shader else {
             return;
         };
 
         let scope = gfx.device().push_error_scope(wgpu::ErrorFilter::Validation);
-        drop(build_effect(gfx, shader, &self.text, &chain.values[shader]));
+        if CATALOG[shader].category.is_surface() {
+            drop(
+                gfx.device()
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some(CATALOG[shader].id),
+                        source: wgpu::ShaderSource::Wgsl(
+                            format!("{MATERIAL_WGSL}{}", self.text).into(),
+                        ),
+                    }),
+            );
+        } else {
+            drop(build_effect(gfx, shader, &self.text, &chain.values[shader]));
+        }
+
         self.pending = Some(Pending {
             shader,
             wgsl: self.text.clone(),
