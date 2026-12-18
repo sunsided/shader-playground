@@ -94,6 +94,23 @@ fn env_fresnel(nv: f32, rough: f32) -> f32 {
     return (0.04 + 0.96 * pow(1.0 - max(nv, 0.0), 5.0)) * (1.0 - 0.7 * rough);
 }
 
+// Drying checks: at most one tapered split per cell, running along the grain (`a.x`), its
+// centre line wandering a little across. `cell` is (along, across) size, `fp` the pixel
+// footprint in the same units, `odds` the share of cells holding a check. Returns 0..1.
+fn checks(a: vec2<f32>, cell: vec2<f32>, width: f32, fp: f32, odds: f32, salt: f32) -> f32 {
+    let row = floor(a.y / cell.y);
+    let shift = hash3(vec3<f32>(row, salt, 3.0)).x * cell.x;
+    let c = vec2<f32>(floor((a.x + shift) / cell.x), row);
+    let h = hash3(vec3<f32>(c, salt));
+    let f = vec2<f32>((a.x + shift) / cell.x - c.x, a.y / cell.y - row);
+    let half_len = 0.3 + 0.18 * h.y;
+    let t = (f.x - 0.5) / half_len;
+    let centre = 0.25 + 0.5 * h.z + 0.08 * sin(f.x * 9.0 + h.x * 20.0);
+    let w = width * (0.5 + h.x) * max(1.0 - t * t * t * t, 0.0) * (0.6 + 0.4 * sin(f.x * 23.0 + h.y * 9.0));
+    let d = abs(f.y - centre) * cell.y;
+    return (1.0 - smoothstep(w * 0.5, w * 0.5 + fp, d)) * step(1.0 - odds, h.x) * min(1.0, w / max(fp, 1e-5) + 0.3) * step(abs(t), 1.0);
+}
+
 /// Plank length in plank widths.
 const PLANK_LENGTH: f32 = 5.0;
 
@@ -163,7 +180,7 @@ fn scratches(uv: vec2<f32>, fp: f32, cells: f32, salt: f32) -> f32 {
     let t = clamp(dot(rel, dir), -len, len);
     let d = length(rel - dir * t);
     let fw = fp * cells;
-    let width = 0.006;
+    let width = 0.012;
     let line = 1.0 - smoothstep(0.0, width + fw, d);
     // A line thinner than a pixel covers only part of it; and the tips taper.
     let taper = 1.0 - smoothstep(len * 0.5, len, abs(dot(rel, dir)));
@@ -217,8 +234,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     albedo *= 1.0 - 0.4 * pores * mix(0.3, 1.0, early_band * ring_fade) * pore_fade;
     // Rays: faint light flecks across the grain.
     let fleck = smoothstep(0.8, 0.9, noise3(vec3<f32>(p.x * 8.0, p.y * 90.0, seed.y * 90.0))) * pore_fade;
-    albedo *= 1.0 + 0.12 * fleck;
-    // Knots: dark, with tight rings of their own, a darker halo and a hairline check.
+    albedo *= 1.0 + 0.07 * fleck;
+    // Knots: dark, with tight rings of their own, and a darker halo.
     let knot_rings = 0.6 + 0.4 * sin(w.z * 180.0) * pore_fade;
     albedo = mix(albedo, dark_wood * 0.55 * knot_rings, w.y);
     albedo *= 1.0 - 0.3 * exp(-w.z * w.z * 60.0);
@@ -228,8 +245,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let edge_x = min(p.x, 1.0 - p.x);
     let edge_y = min(p.y, PLANK_LENGTH - p.y);
     let seam = smoothstep(0.0, 0.006 + footprint, min(edge_x, edge_y));
-    let end_grain = (1.0 - smoothstep(bevel * 0.6, bevel * 1.2, edge_y)) * seam;
-    albedo *= 1.0 - 0.35 * end_grain;
+    let end_grain = (1.0 - smoothstep(bevel, bevel * 1.8, edge_y)) * seam;
+    albedo *= 1.0 - 0.45 * end_grain;
     // Dirt packs into the seams and creeps a little onto the boards.
     let dirt_noise = noise3(vec3<f32>(in.uv * 60.0, 4.0));
     let near_seam = 1.0 - smoothstep(0.0, 0.025 + 0.025 * dirt_noise, min(edge_x, edge_y));
@@ -239,7 +256,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Traffic: a worn path across the floor (macro) dulls and greys the coat.
     let traffic = smoothstep(0.42, 0.72, fbm3(vec3<f32>(in.uv * vec2<f32>(1.4, 0.7), 11.0)));
     let wear = traffic * (0.6 + 0.4 * noise3(vec3<f32>(in.uv * 20.0, 2.0)));
-    albedo = mix(albedo, albedo * 1.12 + vec3<f32>(0.02), wear * 0.5);
+    albedo = mix(albedo, vec3<f32>(dot(albedo, vec3<f32>(0.3, 0.55, 0.15))) * 1.15 + 0.01, wear * 0.3);
 
     // Height slopes from finite differences, a step of about a pixel.
     let e = clamp(footprint, 0.002, 0.02);

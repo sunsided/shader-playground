@@ -173,14 +173,14 @@ fn wall(q: vec2<f32>, bw: f32, face_col: f32, wrap: f32, joint: f32, recess: f32
     // Sand-faced texture plus wire-cut drag lines along the brick on some bricks.
     let sand = (noise3(np * vec3<f32>(22.0, 22.0, 1.0)) - 0.5) * 0.012 * micro_fade;
     let drag = (noise3(vec3<f32>(q.x * 1.2, q.y * 26.0, seed.z * 40.0)) - 0.5) * 0.012 * step(0.5, seed.y) * micro_fade;
-    o.pit = smoothstep(0.8, 0.86, noise3(np * vec3<f32>(13.0, 13.0, 1.0) + 3.0)) * micro_fade * (0.3 + 0.7 * fract(seed.z * 3.1));
+    o.pit = smoothstep(0.8, 0.86, noise3(np * vec3<f32>(13.0, 13.0, 1.0) + 3.0)) * micro_fade * step(0.55, fract(seed.z * 3.1));
     // Inside a chip the broken clay is rough and lower.
     let broken = o.chip * (noise3(np * vec3<f32>(14.0, 14.0, 1.0)) - 0.5) * 0.04 * micro_fade;
     let h_brick = tilt + sand + drag - o.pit * 0.03 + broken;
 
     // Mortar: sunk, eroded unevenly, sandy.
     let erosion = noise3(vec3<f32>(q * 1.7, 5.0));
-    let grains = (noise3(vec3<f32>(q * 34.0, 9.0)) - 0.5) * 0.018 * micro_fade;
+    let grains = (noise3(vec3<f32>(q * 40.0, 9.0)) - 0.5) * 0.008 * micro_fade;
     let h_mortar = -recess * (0.6 + 0.8 * erosion) + grains;
     o.h = mix(h_mortar, h_brick, o.face);
     return o;
@@ -228,9 +228,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let red = vec3<f32>(0.31, 0.095, 0.055);
     let purple = vec3<f32>(0.19, 0.075, 0.065);
     var brick = mix(orange, red, smoothstep(0.2, 0.8, s.x));
-    brick = mix(brick, purple, smoothstep(0.75, 1.0, fract(s.y * 7.13)) * 0.8);
+    brick = mix(brick, purple, smoothstep(0.7, 1.0, fract(s.y * 7.13)) * 0.9);
+    // Some came from the cooler end of the kiln: paler, yellower.
+    brick = mix(brick, vec3<f32>(0.47, 0.27, 0.13), smoothstep(0.8, 1.0, fract(s.x * 3.71)) * 0.8);
     brick = mix(vec3<f32>(0.3, 0.13, 0.07), brick, 0.35 + 0.65 * var_amt);
-    brick *= 1.0 + (s.z - 0.5) * 0.45 * var_amt;
+    brick *= 1.0 + (s.z - 0.5) * 0.6 * var_amt;
     let clinker = step(fract(s.z * 13.7), 0.07 * var_amt);
     brick = mix(brick, vec3<f32>(0.075, 0.042, 0.036), clinker);
     let ends = smoothstep(0.55, 1.0, abs(w.local.x) / max(w.half.x, 1e-3)) * fract(s.x * 5.3);
@@ -240,7 +242,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let micro_fade = 1.0 - smoothstep(0.02, 0.06, fw);
     let speck = smoothstep(0.78, 0.86, noise3(vec3<f32>(q * 28.0, s.x * 9.0))) * micro_fade;
     brick = mix(brick, brick * vec3<f32>(0.45, 0.4, 0.4), speck);
-    brick = mix(brick, brick * 0.55, w.pit);
+    brick = mix(brick, brick * 0.7, w.pit);
     // Chips show paler, unfired-looking clay.
     brick = mix(brick, brick * vec3<f32>(1.25, 1.3, 1.3) + vec3<f32>(0.03, 0.02, 0.01), w.chip * (1.0 - clinker));
 
@@ -253,9 +255,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Weathering in world space so it runs across corners: salt bloom wicking out of the
     // joints, low on the wall; soot and grime washed down in streaks.
     let wp = in.world;
-    let bloom_mask = smoothstep(0.5, 0.75, fbm3(wp * 2.2 + 3.0) + (0.25 - wp.y * 0.3)) * wear;
-    let near_joint = 1.0 - smoothstep(0.0, 0.25, -w.d) * 0.7;
-    let bloom = bloom_mask * near_joint * (0.6 + 0.4 * noise3(vec3<f32>(q * 6.0, 1.0)));
+    let bloom_mask = smoothstep(0.58, 0.8, fbm3(wp * 2.2 + 3.0) + 0.12 - wp.y * 0.25) * wear;
+    let near_joint = 1.0 - smoothstep(0.0, 0.3, -w.d) * 0.8;
+    let bloom = bloom_mask * near_joint * smoothstep(0.3, 0.8, noise3(vec3<f32>(q * 5.0, 1.0)));
     albedo = mix(albedo, vec3<f32>(0.62, 0.61, 0.57), saturate(bloom) * 0.75);
     let streak = noise3(vec3<f32>(wp.x * 9.0 + wp.z * 9.0, wp.y * 0.7, 3.0)) * noise3(wp * 1.5 + 8.0);
     let grime = smoothstep(0.25, 0.5, streak) * wear * (0.6 + 0.4 * saturate(wp.y + 0.5));

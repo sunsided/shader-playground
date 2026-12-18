@@ -1,9 +1,11 @@
 // Rainy window: a pane fogged with condensation, beaded with drops and cut by runners.
-// - Fog: the scene blurred (a jittered 20-tap disc) and lifted by scattered room light,
+// - Fog: the scene blurred (a jittered 24-tap disc plus a 6-tap wide ring for light
+//   glowing through) and lifted by scattered room light,
 //   thicker in breath-like patches and textured by a dense layer of micro droplets, each a
 //   tiny lens with a glint on top and a dark lower lip.
-// - Drops: every drop is a metaball, so drops that touch merge into one body of water. The
-//   summed field gives a height (a spherical cap for a lone drop) and its analytic gradient
+// - Drops: every drop is a smooth kernel; a polynomial smooth max of the kernels bridges
+//   drops that touch into one body of water without raising bumps where they nest. The
+//   field gives a height (about a spherical cap for a lone drop) and its analytic gradient
 //   the lens normal. Drops sag (fuller at the bottom), grow slowly and evaporate, and each
 //   has a dry halo where it soaked up the fog around it.
 // - Lens: a drop shows the scene sharp, flipped and shrunk (the view is pulled from the far
@@ -54,12 +56,12 @@ fn vnoise(p: vec2<f32>) -> f32 {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-/// Metaball threshold and the visible radius of a lone blob in kernel units.
+/// Field threshold and the visible radius of a lone drop in kernel units.
 const T: f32 = 0.3;
 const S0: f32 = 0.6741;
 
-/// The summed metaball field: value, gradient (per screen-height unit), the field-weighted
-/// radius sum (for the lens size of merged drops) and the dry-halo field.
+/// The merged drop field: value, gradient (per screen-height unit), the blended drop radius
+/// (for the lens size of merged drops) and the dry-halo field.
 struct Field {
     f: f32,
     g: vec2<f32>,
@@ -80,9 +82,15 @@ fn blob(fld: ptr<function, Field>, p: vec2<f32>, c: vec2<f32>, r: f32) {
     let s2 = dot(q, q);
     if s2 < 1.0 {
         let u = 1.0 - s2;
-        (*fld).f += u * u;
-        (*fld).g += -4.0 * u * vec2<f32>(q.x, q.y * sy) / big_r;
-        (*fld).rw += u * u * r;
+        let f = u * u;
+        let g = -4.0 * u * vec2<f32>(q.x, q.y * sy) / big_r;
+        // Polynomial smooth max, not a sum: touching drops bridge into one, but a drop
+        // inside a bigger one does not raise a bump on it.
+        let k = 0.3;
+        let w = clamp(0.5 + 0.5 * (f - (*fld).f) / k, 0.0, 1.0);
+        (*fld).f = mix((*fld).f, f, w) + k * w * (1.0 - w);
+        (*fld).g = mix((*fld).g, g, w);
+        (*fld).rw = mix((*fld).rw, r, w);
     }
     let sh = s2 * 0.3;
     if sh < 1.0 {
@@ -134,14 +142,16 @@ fn runners(fld: ptr<function, Field>, p: vec2<f32>, t: f32) -> f32 {
         }
 
         // Trail above the drop: a cleared strip, ragged at its edges, fogging over with age.
+        // Fades out while the runner is off screen, so the next lap doesn't pop it away.
+        let gone = 1.0 - smoothstep(1.0, 1.3, yh);
         let behind = yh - p.y;
         if behind > 0.0 {
             let age = behind / (stride * rate);
             let px = runner_x(c, p.y);
             let rag = 0.75 + 0.5 * vnoise(vec2<f32>(p.y * 90.0, c));
             let width = r * 0.7 * rag * (1.0 - 0.4 * smoothstep(0.0, 25.0, age));
-            let in_trail = 1.0 - smoothstep(width * 0.6, width, abs(p.x - px));
-            wipe = max(wipe, in_trail * exp(-age * 0.12));
+            let in_trail = 1.0 - smoothstep(width * 0.3, width * 1.1, abs(p.x - px));
+            wipe = max(wipe, in_trail * exp(-age * 0.12) * gone);
             // Beads left behind in slots along the trail, shrinking as they evaporate.
             let slot_h = 0.011;
             let slot = floor(p.y / slot_h);
@@ -150,7 +160,7 @@ fn runners(fld: ptr<function, Field>, p: vec2<f32>, t: f32) -> f32 {
                 let hb = hash22(vec2<f32>(lap_seed, s));
                 let yb = (s + 0.5) * slot_h;
                 let keep = step(0.42, hb.x) * step(r * 2.0, yh - yb);
-                let rb = (0.0022 + 0.0042 * hb.y * hb.y) * keep * (1.0 - smoothstep(10.0, 45.0, (yh - yb) / (stride * rate)));
+                let rb = (0.0022 + 0.0042 * hb.y * hb.y) * keep * gone * (1.0 - smoothstep(10.0, 45.0, (yh - yb) / (stride * rate)));
                 let xb = runner_x(c, yb) + (hb.x - 0.7) * r * 1.1;
                 blob(fld, p, vec2<f32>(xb, yb), rb);
             }
@@ -217,7 +227,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let gl = length(fld.g);
     // Coverage with an anti-aliased rim: the field's distance to threshold in pixels.
     let cover = clamp(excess / max(gl * px, 1e-5) + 0.5, 0.0, 1.0);
-    let r_avg = fld.rw / max(fld.f, 1e-4);
+    let r_avg = fld.rw;
     // Height of the cap (in screen heights) and its slope, from the field.
     let hs = r_avg * S0;
     let grad_h = hs * fld.g / (2.0 * sqrt(max(excess, 1e-4) * (1.0 - T)));

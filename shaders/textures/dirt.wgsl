@@ -1,6 +1,318 @@
-// Placeholder: being written.
+// Dirt floor: packed earth in world space (sharp triplanar, one plane per cube face). Broad
+// swells, trodden clumps and grit make the height; where the floor has dried out, mud
+// cracks split it into polygons (two-pass voronoi border distance, some cells split again)
+// whose rims curl up and pale. Partly buried pebbles and finer gravel sit in it, each its
+// own stone colour, with a shadow ring around; a few straw bits and twigs lie on top. Damp
+// patches gather in the hollows, darker and with a soft sheen. Height drives the normal
+// (finite differences, surface gradient), AO and roughness; fine detail fades with the
+// pixel footprint.
+// params: x = scale, y = pebbles, z = cracks, w = moisture.
+
+// Integer PCG hash on the float's bits, and value noise and fbm on it.
+fn pcg3d(v0: vec3<u32>) -> vec3<u32> {
+    var v = v0 * 1664525u + 1013904223u;
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    v = v ^ (v >> vec3<u32>(16u));
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    return v;
+}
+
+fn hash3(p: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(pcg3d(bitcast<vec3<u32>>(p))) / 4294967295.0;
+}
+
+fn noise3(p: vec3<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = mix(hash3(i).x, hash3(i + vec3<f32>(1.0, 0.0, 0.0)).x, u.x);
+    let b = mix(hash3(i + vec3<f32>(0.0, 1.0, 0.0)).x, hash3(i + vec3<f32>(1.0, 1.0, 0.0)).x, u.x);
+    let c = mix(hash3(i + vec3<f32>(0.0, 0.0, 1.0)).x, hash3(i + vec3<f32>(1.0, 0.0, 1.0)).x, u.x);
+    let d = mix(hash3(i + vec3<f32>(0.0, 1.0, 1.0)).x, hash3(i + vec3<f32>(1.0, 1.0, 1.0)).x, u.x);
+    return mix(mix(a, b, u.y), mix(c, d, u.y), u.z);
+}
+
+fn fbm3(p0: vec3<f32>) -> f32 {
+    var p = p0;
+    var amp = 0.5;
+    var sum = 0.0;
+    for (var i = 0; i < 5; i++) {
+        sum += amp * noise3(p);
+        p = p * 2.03 + vec3<f32>(1.7, 9.2, 4.1);
+        amp *= 0.5;
+    }
+    return sum;
+}
+
+// The normal facing the eye: both sides of a sheet are drawn.
+fn facing(n: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
+    let n0 = normalize(n);
+    return select(-n0, n0, dot(n0, scene.eye_time.xyz - world) > 0.0);
+}
+
+// Diffuse scene light plus a GGX sun highlight and a dim sky reflection, for a rough
+// dielectric (F0 0.04). `ao` darkens the ambient-lit share and the reflections.
+fn shade(albedo: vec3<f32>, n: vec3<f32>, rough: f32, ao: f32, world: vec3<f32>) -> vec3<f32> {
+    let v = normalize(scene.eye_time.xyz - world);
+    let l = scene.dir_direction.xyz;
+    let h = normalize(v + l);
+    let nl = max(dot(n, l), 0.0);
+    let nv = max(dot(n, v), 1e-3);
+    let a = max(rough * rough, 0.002);
+    let a2 = a * a;
+    let nh = max(dot(n, h), 0.0);
+    let dd = nh * nh * (a2 - 1.0) + 1.0;
+    let ggx = a2 / (3.14159 * dd * dd);
+    let vis = 0.5 / (nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2) + 1e-4);
+    let f = 0.04 + 0.96 * pow(1.0 - max(dot(h, v), 0.0), 5.0);
+    var sun = vec3<f32>(0.0);
+    if nl > 0.0 {
+        sun = scene.dir_color.rgb * (ggx * vis * f * nl) * scene_dir_lit(world, n);
+    }
+    let light = scene_light(world, n);
+    let diffuse = albedo * (light - scene.ambient.rgb * (1.0 - ao));
+    let fenv = 0.04 + 0.96 * pow(1.0 - nv, 5.0) * (1.0 - rough) * (1.0 - rough);
+    let sky = mix(scene.ambient.rgb * 0.6, scene.ambient.rgb * 2.0 + scene.dir_color.rgb * 0.05, saturate(reflect(-v, n).y * 0.5 + 0.5));
+    return diffuse + (sun + sky * fenv) * ao * ao;
+}
+
+struct Ground {
+    // Height in units of 10 cm.
+    h: f32,
+    // Pebble cover (0..1), its colour seed, and the shadow ring around pebbles.
+    pebble: f32,
+    pebble_seed: f32,
+    ring: f32,
+    // Inside a crack (0..1), and the lifted, sun-dried rim along it.
+    crack: f32,
+    rim: f32,
+    // Straw and twig bits.
+    bits: f32,
+}
+
+// Distance to the nearest cell border of a jittered grid (iq's two-pass voronoi), and the
+// cell's id.
+fn voronoi_border(x: vec2<f32>, jitter: f32, seed: f32) -> vec3<f32> {
+    let ip = floor(x);
+    let fp = fract(x);
+    var mr = vec2<f32>(0.0);
+    var mg = vec2<f32>(0.0);
+    var md = 8.0;
+    for (var j = -1; j <= 1; j++) {
+        for (var i = -1; i <= 1; i++) {
+            let g = vec2<f32>(f32(i), f32(j));
+            let o = 0.5 + (hash3(vec3<f32>(ip + g, seed)).xy - 0.5) * jitter;
+            let r = g + o - fp;
+            let d = dot(r, r);
+            if d < md {
+                md = d;
+                mr = r;
+                mg = g;
+            }
+        }
+    }
+    var bd = 8.0;
+    for (var j = -1; j <= 1; j++) {
+        for (var i = -1; i <= 1; i++) {
+            let g = mg + vec2<f32>(f32(i), f32(j));
+            let o = 0.5 + (hash3(vec3<f32>(ip + g, seed)).xy - 0.5) * jitter;
+            let r = g + o - fp;
+            let dr = r - mr;
+            if dot(dr, dr) > 1e-5 {
+                bd = min(bd, dot(0.5 * (mr + r), normalize(dr)));
+            }
+        }
+    }
+    return vec3<f32>(bd, ip + mg);
+}
+
+// Rounded, partly buried stones scattered in a jittered grid of `cell`-sized cells; keeps
+// a share `density` of the cells. Returns cover, height (10 cm units), seed, ring shadow.
+fn stones(u: vec2<f32>, cell: f32, density: f32, rmin: f32, rmax: f32, seed: f32) -> vec4<f32> {
+    let x = u / cell;
+    let ip = floor(x);
+    var best = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    for (var j = -1; j <= 1; j++) {
+        for (var i = -1; i <= 1; i++) {
+            let id = ip + vec2<f32>(f32(i), f32(j));
+            let r = hash3(vec3<f32>(id, seed));
+            let r2 = hash3(vec3<f32>(id, seed + 1.0));
+            if r.z < density {
+                let centre = (id + 0.5 + (r.xy - 0.5) * 0.6) * cell;
+                let rad = mix(rmin, rmax, r2.x * r2.x);
+                // Elongated and turned, with a lumpy outline.
+                let a = r2.y * 6.2831853;
+                let ca = cos(a);
+                let sa = sin(a);
+                var d = u - centre;
+                d = vec2<f32>(ca * d.x + sa * d.y, -sa * d.x + ca * d.y) * vec2<f32>(1.0, 1.2 + 0.6 * r2.z);
+                let ang = atan2(d.y, d.x);
+                let lump = 1.0 + 0.07 * sin(ang * 3.0 + r.x * 40.0) + 0.04 * sin(ang * 5.0 + r.y * 30.0);
+                let t = length(d) / (rad * lump);
+                let dome = sqrt(max(1.0 - t * t, 0.0));
+                let h = dome * rad * 0.7 - rad * 0.2 * r2.z;
+                let cover = 1.0 - smoothstep(0.92, 1.0, t);
+                let ring = (1.0 - smoothstep(1.0, 1.45, t)) * (1.0 - cover);
+                if h > best.y || cover > best.x {
+                    best = vec4<f32>(max(cover, best.x), max(h, best.y), fract(r.x * 7.31 + r2.z), max(ring, best.w));
+                } else {
+                    best.w = max(best.w, ring);
+                }
+            }
+        }
+    }
+    return best;
+}
+
+// The floor at `u` (units of 10 cm, planar). `fw` is the pixel footprint in the same units.
+fn ground(u: vec2<f32>, pebbles: f32, cracks: f32, fw: f32) -> Ground {
+    var o: Ground;
+    let fine = 1.0 - smoothstep(0.03, 0.09, fw);
+    // Packed earth: broad swells, trodden clumps, grit.
+    var h = (fbm3(vec3<f32>(u * 0.12, 1.0)) - 0.5) * 0.5;
+    h += (noise3(vec3<f32>(u * 0.9, 2.0)) - 0.5) * 0.08;
+    h += (noise3(vec3<f32>(u * 3.1, 3.0)) - 0.5) * 0.03;
+    h += (noise3(vec3<f32>(u * 11.0, 4.0)) - 0.5) * 0.014 * fine;
+
+    // Mud cracks: polygons a couple of decimetres across, only where the floor dried out;
+    // their edges curl up, and some cells are split again by finer cracks.
+    let region = smoothstep(0.62 - 0.35 * cracks, 0.7 - 0.35 * cracks, noise3(vec3<f32>(u * 0.2, 5.0)));
+    let warp = vec2<f32>(noise3(vec3<f32>(u * 0.6, 6.0)), noise3(vec3<f32>(u * 0.6, 7.0))) - 0.5;
+    let vb = voronoi_border(u / 2.4 + warp * 0.35, 0.85, 8.0);
+    let bd = vb.x * 2.4;
+    let width = (0.025 + 0.06 * cracks * noise3(vec3<f32>(u * 0.5, 9.0))) * region;
+    let aa = fw * 0.75;
+    var crack = 1.0 - smoothstep(width - aa, width + aa, bd);
+    let vb2 = voronoi_border(u / 1.1 + warp * 0.5 + 3.7, 0.9, 10.0);
+    let sub = step(0.55, hash3(vec3<f32>(vb.yz, 11.0)).x) * region;
+    let w2 = width * 0.45 * sub;
+    crack = max(crack, (1.0 - smoothstep(w2 - aa, w2 + aa, vb2.x * 1.1)) * step(0.02, w2));
+    let rim = smoothstep(0.35, 0.0, bd) * region;
+    h += rim * 0.05;
+    h -= crack * (0.12 + 0.1 * cracks);
+    o.crack = crack;
+    o.rim = rim;
+
+    // Pebbles: a few stones and finer gravel, sitting in the earth.
+    let big = stones(u, 1.3, 0.12 + 0.4 * pebbles, 0.12, 0.42, 20.0);
+    let small = stones(u, 0.45, 0.1 + 0.45 * pebbles, 0.04, 0.12, 30.0);
+    let sm_fade = 1.0 - smoothstep(0.02, 0.05, fw);
+    o.pebble = max(big.x, small.x * sm_fade);
+    o.pebble_seed = select(small.z, big.z, big.x > 0.5);
+    o.ring = max(big.w, small.w * sm_fade);
+    h = max(h, h * (1.0 - big.x) + big.y + h * 0.3);
+    h = mix(h, h + small.y, small.x * sm_fade);
+
+    // Straw and twigs: thin short segments in sparse cells.
+    let bc = floor(u / 2.0);
+    var bits = 0.0;
+    for (var j = -1; j <= 1; j++) {
+        for (var i = -1; i <= 1; i++) {
+            let id = bc + vec2<f32>(f32(i), f32(j));
+            let r = hash3(vec3<f32>(id, 40.0));
+            if r.z < 0.15 {
+                let c = (id + 0.25 + 0.5 * r.xy) * 2.0;
+                let a = fract(r.x * 9.1) * 6.2831853;
+                let dir = vec2<f32>(cos(a), sin(a));
+                let len = 0.4 + 0.8 * fract(r.y * 5.7);
+                let d = u - c;
+                let t = clamp(dot(d, dir), -len, len);
+                let dist = length(d - dir * t + vec2<f32>(-dir.y, dir.x) * 0.04 * sin(t * 5.0));
+                let wdt = 0.03 + 0.02 * fract(r.z * 3.3);
+                bits = max(bits, 1.0 - smoothstep(wdt - aa, wdt + aa, dist));
+            }
+        }
+    }
+    o.bits = bits;
+    h += bits * 0.03;
+    o.h = h;
+    return o;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let k = in.params.x * 0.0 + in.params.y * 0.0 + in.params.z * 0.0 + in.params.w * 0.0;
-    return vec4<f32>(vec3<f32>(0.5 + k), 1.0);
+    let scale = in.params.x * 5.0;
+    let pebbles = in.params.y;
+    let cracks = in.params.z;
+    let moisture = in.params.w;
+    let n_geo = facing(in.normal, in.world);
+    let p = in.world * scale;
+    let fw = max(length(dpdx(p)), length(dpdy(p)));
+    let e = max(fw * 0.6, 0.01);
+
+    // Sharp triplanar in world space: one plane per cube face, narrow blends on curves.
+    var wts = pow(abs(n_geo), vec3<f32>(8.0));
+    wts /= wts.x + wts.y + wts.z;
+    var g = vec3<f32>(0.0);
+    var gr: Ground;
+    var best = 0.0;
+    var h = 0.0;
+    for (var k = 0; k < 3; k++) {
+        let wk = wts[k];
+        if wk > 0.01 {
+            var c = p.xy;
+            if k == 0 {
+                c = p.zy;
+            } else if k == 1 {
+                c = p.xz;
+            }
+            let s0 = ground(c, pebbles, cracks, fw);
+            let ga = (ground(c + vec2<f32>(e, 0.0), pebbles, cracks, fw).h - s0.h) / e;
+            let gb = (ground(c + vec2<f32>(0.0, e), pebbles, cracks, fw).h - s0.h) / e;
+            var g3 = vec3<f32>(ga, gb, 0.0);
+            if k == 0 {
+                g3 = vec3<f32>(0.0, gb, ga);
+            } else if k == 1 {
+                g3 = vec3<f32>(ga, 0.0, gb);
+            }
+            g += g3 * wk;
+            h += s0.h * wk;
+            if wk > best {
+                best = wk;
+                gr = s0;
+            }
+        }
+    }
+    let n = normalize(n_geo - (g - dot(g, n_geo) * n_geo));
+
+    // Earth: dark packed loam and paler dry dust, in patches and on the high spots.
+    let wp = p * 0.08;
+    let patch_n = fbm3(wp + 2.0);
+    var albedo = mix(vec3<f32>(0.19, 0.125, 0.075), vec3<f32>(0.33, 0.25, 0.16), smoothstep(0.3, 0.7, patch_n + h * 0.6));
+    albedo = mix(albedo, vec3<f32>(0.22, 0.13, 0.08), smoothstep(0.55, 0.75, noise3(wp * 3.0 + 7.0)) * 0.6);
+    albedo *= 0.88 + 0.24 * noise3(p * 1.7);
+    let fine = 1.0 - smoothstep(0.03, 0.09, fw);
+    albedo *= mix(1.0, 0.85 + 0.3 * noise3(p * 9.0 + 3.0), fine);
+    // Dry rims of the crack polygons are paler; crack floors dark.
+    albedo = mix(albedo, albedo * 1.25 + vec3<f32>(0.02, 0.018, 0.012), gr.rim * 0.6);
+    albedo = mix(albedo, albedo * 0.35, gr.crack);
+
+    // Pebbles: greys, browns, an odd pale quartz or dark basalt, each its own.
+    let ps = gr.pebble_seed;
+    var stone = mix(vec3<f32>(0.2, 0.19, 0.17), vec3<f32>(0.27, 0.19, 0.12), smoothstep(0.3, 0.6, ps));
+    stone = mix(stone, vec3<f32>(0.42, 0.4, 0.36), step(0.93, ps));
+    stone = mix(stone, vec3<f32>(0.08, 0.08, 0.085), step(ps, 0.1));
+    stone *= 0.85 + 0.3 * fract(ps * 13.7);
+    stone *= 0.9 + 0.2 * noise3(p * 6.0 + ps * 30.0);
+    // Dust clings to the stones' lower flanks.
+    stone = mix(stone, albedo, 0.35 * (1.0 - saturate(dot(n, n_geo) * 2.0 - 1.0)));
+    albedo = mix(albedo, stone, gr.pebble);
+    albedo = mix(albedo, mix(vec3<f32>(0.34, 0.26, 0.12), vec3<f32>(0.1, 0.06, 0.035), step(0.5, fract(ps * 3.0))), gr.bits);
+
+    // Damp: dark patches that collect in the hollows, with a faint sheen.
+    let wet_n = fbm3(wp * 1.3 + 11.0);
+    let wet = smoothstep(0.62 - 0.45 * moisture, 0.72 - 0.45 * moisture, wet_n - h * 0.5) * step(0.001, moisture);
+    albedo = mix(albedo, pow(albedo, vec3<f32>(1.3)) * 0.6, wet * (1.0 - gr.pebble * 0.4));
+
+    let ao = (1.0 - 0.55 * gr.ring) * (1.0 - 0.6 * gr.crack) * (1.0 - 0.25 * smoothstep(0.0, -0.3, h));
+    var rough = mix(0.93, 0.72, gr.pebble);
+    rough = mix(rough, 0.42, wet);
+    let kappa = length(fwidth(n));
+    rough = sqrt(rough * rough + min(2.0 * kappa * kappa, 0.18));
+    let col = shade(albedo, n, rough, ao, in.world);
+    return vec4<f32>(scene_fog(in.world, col), 1.0);
 }
