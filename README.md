@@ -1,5 +1,7 @@
 # Shader Gallery for game-toolkit
 
+[![Built with game-toolkit](https://img.shields.io/badge/built%20with-game--toolkit-ffb85c)](https://game-toolkit.dev/)
+
 A browsable, tweakable gallery of WGSL shaders built on
 [game-toolkit](https://game-toolkit.dev/). Every shader is a plain
 `ShaderEffect` body, so what you see here drops into a game unchanged.
