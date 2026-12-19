@@ -65,11 +65,37 @@ fn cloud_density(p: vec3<f32>, t: f32) -> f32 {
     let h = (p.y - CLOUD_LOW) / (CLOUD_HIGH - CLOUD_LOW);
     let profile = smoothstep(0.0, 0.2, h) * smoothstep(1.0, 0.5, h);
     let q = p * 0.35 + vec3<f32>(t * 0.08, 0.0, t * 0.03);
-    // Billowy base shape, then high-frequency erosion of its edges.
-    let base = noise3(q) * 0.6 + noise3(q * 2.1) * 0.3 + noise3(q * 4.3) * 0.1;
+    // Billowy base shape, then high-frequency erosion of its edges. The first octave alone
+    // tells clear air: even with the other two at their maximum it stays under coverage.
+    let first = noise3(q) * 0.6;
+    if (first + 0.4) * profile <= 1.0 - params.coverage {
+        return 0.0;
+    }
+
+    let base = first + noise3(q * 2.1) * 0.3 + noise3(q * 4.3) * 0.1;
     let shape = smoothstep(1.0 - params.coverage, 1.0 - params.coverage + 0.25, base * profile);
+    // Erosion only bites into the edges of cloud: skip its noise in clear air and in the
+    // dense cores, where `1 - shape` would scale it away anyway.
+    if shape <= 0.0 {
+        return 0.0;
+    }
+
+    if shape >= 0.97 {
+        return shape * params.density * 4.0;
+    }
+
     let erode = noise3(q * 9.1) * 0.6 + noise3(q * 19.0) * 0.4;
     return max(shape - erode * 0.35 * (1.0 - shape), 0.0) * params.density * 4.0;
+}
+
+// A cheap, blurrier [`cloud_density`] for the shadow rays: two octaves, no erosion.
+fn shadow_density(p: vec3<f32>, t: f32) -> f32 {
+    let h = (p.y - CLOUD_LOW) / (CLOUD_HIGH - CLOUD_LOW);
+    let profile = smoothstep(0.0, 0.2, h) * smoothstep(1.0, 0.5, h);
+    let q = p * 0.35 + vec3<f32>(t * 0.08, 0.0, t * 0.03);
+    let base = noise3(q) * 0.65 + noise3(q * 2.1) * 0.35;
+    let shape = smoothstep(1.0 - params.coverage, 1.0 - params.coverage + 0.25, base * profile);
+    return shape * params.density * 4.0;
 }
 
 // View direction for heading `yaw` and downward tilt `pitch`, in radians: what a game
@@ -105,20 +131,39 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // March through the slab between the cloud base and top.
     let t0 = CLOUD_LOW / rd.y;
     let t1 = CLOUD_HIGH / rd.y;
-    let steps = 48;
+    let steps = 28;
     let step_len = (t1 - t0) / f32(steps);
     let jitter = hash3(vec3<f32>(in.pos.xy, 1.0)).x;
     var trans = 1.0;
     var light = vec3<f32>(0.0);
     let sun_col = mix(vec3<f32>(1.0, 0.95, 0.9), vec3<f32>(1.0, 0.5, 0.25), low_sun) * 2.2;
     let ambient = mix(vec3<f32>(0.45, 0.55, 0.75), vec3<f32>(0.4, 0.3, 0.35), low_sun);
+    // Through clear air the march takes double strides; on hitting cloud after one it steps
+    // back and goes on in single steps, so cloud tops don't come out sliced.
+    var along = t0 + jitter * step_len;
+    var striding = false;
     for (var i = 0; i < steps; i++) {
-        let p = rd * (t0 + (f32(i) + jitter) * step_len);
+        if along > t1 {
+            break;
+        }
+
+        let p = rd * along;
         let d = cloud_density(p, t);
+        if d > 0.001 && striding {
+            along -= step_len;
+            striding = false;
+            continue;
+        }
+
+        striding = d <= 0.001;
+        along += step_len * select(1.0, 2.0, striding);
         if d > 0.001 {
             var shadow = 0.0;
-            for (var j = 1; j <= 4; j++) {
-                shadow += cloud_density(p + sun * f32(j) * 0.35, t);
+            // Three taps towards the sun, spaced wider further out: the same reach as four
+            // evenly spaced ones.
+            for (var j = 1; j <= 3; j++) {
+                let reach = f32(j * j) * 0.16 + 0.19;
+                shadow += shadow_density(p + sun * reach, t) * (0.9 + 0.3 * f32(j - 1));
             }
             let beer = exp(-shadow * 0.9);
             let powder = 1.0 - exp(-d * 2.0);

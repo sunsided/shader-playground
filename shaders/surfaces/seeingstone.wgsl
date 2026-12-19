@@ -21,27 +21,30 @@ fn hash3(p: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(pcg3d(bitcast<vec3<u32>>(p))) / 4294967295.0;
 }
 
-fn noise3(p: vec3<f32>) -> f32 {
+// Value noise with three independent channels for the price of one: every lattice hash
+// already gives three values.
+fn noise3v(p: vec3<f32>) -> vec3<f32> {
     let i = floor(p);
     let f = fract(p);
     let u = f * f * (3.0 - 2.0 * f);
-    let a = mix(hash3(i).x, hash3(i + vec3<f32>(1.0, 0.0, 0.0)).x, u.x);
-    let b = mix(hash3(i + vec3<f32>(0.0, 1.0, 0.0)).x, hash3(i + vec3<f32>(1.0, 1.0, 0.0)).x, u.x);
-    let c = mix(hash3(i + vec3<f32>(0.0, 0.0, 1.0)).x, hash3(i + vec3<f32>(1.0, 0.0, 1.0)).x, u.x);
-    let d = mix(hash3(i + vec3<f32>(0.0, 1.0, 1.0)).x, hash3(i + vec3<f32>(1.0, 1.0, 1.0)).x, u.x);
+    let a = mix(hash3(i), hash3(i + vec3<f32>(1.0, 0.0, 0.0)), u.x);
+    let b = mix(hash3(i + vec3<f32>(0.0, 1.0, 0.0)), hash3(i + vec3<f32>(1.0, 1.0, 0.0)), u.x);
+    let c = mix(hash3(i + vec3<f32>(0.0, 0.0, 1.0)), hash3(i + vec3<f32>(1.0, 0.0, 1.0)), u.x);
+    let d = mix(hash3(i + vec3<f32>(0.0, 1.0, 1.0)), hash3(i + vec3<f32>(1.0, 1.0, 1.0)), u.x);
     return mix(mix(a, b, u.y), mix(c, d, u.y), u.z);
 }
 
-fn fbm3(p0: vec3<f32>) -> f32 {
+// Three-octave vector fbm, for the domain warp.
+fn fbm3v(p0: vec3<f32>) -> vec3<f32> {
     var p = p0;
     var amp = 0.5;
-    var sum = 0.0;
-    for (var i = 0; i < 5; i++) {
-        sum += amp * noise3(p);
+    var sum = vec3<f32>(0.0);
+    for (var i = 0; i < 3; i++) {
+        sum += amp * noise3v(p);
         p = p * 2.03 + vec3<f32>(1.7, 9.2, 4.1);
         amp *= 0.5;
     }
-    return sum;
+    return sum / 0.875;
 }
 
 fn rotate_y(p: vec3<f32>, a: f32) -> vec3<f32> {
@@ -50,18 +53,28 @@ fn rotate_y(p: vec3<f32>, a: f32) -> vec3<f32> {
     return vec3<f32>(c * p.x + s * p.z, p.y, -s * p.x + c * p.z);
 }
 
-// Smoke density and fire glow at `p` inside the orb.
-fn storm(p: vec3<f32>, t: f32) -> vec2<f32> {
-    let r = length(p);
-    // The storm turns as a whole; the inner layers lead and fall back by a bounded angle.
-    // A twist that grew with time would wind every feature into thin threads.
-    let q = rotate_y(p, t * 0.4 + sin(t * 0.25) * 1.2 * (1.0 - r));
-    // The smoke itself boils: the warp field drifts through time.
+// The storm's frame at `p`: it turns as a whole, and the inner layers lead and fall back by
+// a bounded angle. A twist that grew with time would wind every feature into thin threads.
+fn storm_space(p: vec3<f32>, t: f32) -> vec3<f32> {
+    return rotate_y(p, t * 0.4 + sin(t * 0.25) * 1.2 * (1.0 - length(p)));
+}
+
+// The domain warp at `p`, drifting through time so the smoke boils. Low-frequency, so the
+// march evaluates it at a few points per ray and interpolates.
+fn warp_at(p: vec3<f32>, t: f32) -> vec3<f32> {
     let drift = vec3<f32>(0.0, t * 0.15, t * 0.1);
-    let warp = vec3<f32>(fbm3(q * 2.0 + drift), fbm3(q * 2.0 + 4.0 - drift), fbm3(q * 2.0 - 3.0 + drift.zxy));
-    let smoke = smoothstep(0.35, 0.8, fbm3(q * 3.0 + warp * 1.6)) * smoothstep(1.0, 0.75, r);
+    return fbm3v(storm_space(p, t) * 2.0 + drift);
+}
+
+// Smoke density and fire glow at `p` inside the orb, given the warp there. One vector fbm
+// serves both: its first channel shapes the smoke, its second the glowing tendrils.
+fn storm(p: vec3<f32>, t: f32, warp: vec3<f32>) -> vec2<f32> {
+    let r = length(p);
+    let q = storm_space(p, t);
+    let field = fbm3v(q * 3.0 + warp * 1.6);
+    let smoke = smoothstep(0.35, 0.8, field.x) * smoothstep(1.0, 0.75, r);
     let core = exp(-r * r * 10.0) * 1.5;
-    let tendrils = pow(fbm3(q * 5.0 - warp + drift * 0.5), 3.0) * exp(-r * 4.5) * 5.0;
+    let tendrils = pow(field.y, 3.0) * exp(-r * 4.5) * 5.0;
     return vec2<f32>(smoke, core + tendrils);
 }
 
@@ -81,13 +94,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ember = vec3<f32>(1.0, 0.42, 0.12);
     let other = 0.5 + 0.5 * cos(6.28318 * (in.params.w + vec3<f32>(0.0, 0.33, 0.67)));
     let fire_col = mix(ember, other, smoothstep(0.0, 0.05, in.params.w));
-    let steps = 48;
+    // Fewer steps, each started at a per-pixel offset, so step bands become fine grain.
+    let steps = 24;
     let dt = (t_exit - t_enter) / f32(steps);
+    // The warp at four points along the ray, interpolated between them.
+    let span = t_exit - t_enter;
+    let w0 = warp_at(eye + rd * t_enter, t);
+    let w1 = warp_at(eye + rd * (t_enter + span / 3.0), t);
+    let w2 = warp_at(eye + rd * (t_enter + span * 2.0 / 3.0), t);
+    let w3 = warp_at(eye + rd * t_exit, t);
+    let jitter = fract(52.9829189 * fract(dot(in.clip.xy, vec2<f32>(0.06711056, 0.00583715))));
     var light = vec3<f32>(0.0);
     var trans = 1.0;
     for (var i = 0; i < steps; i++) {
-        let p = eye + rd * (t_enter + (f32(i) + 0.5) * dt);
-        let s = storm(p, t);
+        let p = eye + rd * (t_enter + (f32(i) + jitter) * dt);
+        let k = (f32(i) + jitter) / f32(steps) * 3.0;
+        let warp = select(select(mix(w2, w3, k - 2.0), mix(w1, w2, k - 1.0), k < 2.0), mix(w0, w1, k), k < 1.0);
+        let s = storm(p, t, warp);
         let glow = fire_col * fire_col * s.y * in.params.z * 3.0;
         // Smoke is lit by the fire behind it: brighter near the core.
         let smoke_col = mix(vec3<f32>(0.01, 0.01, 0.015), fire_col * 0.3, exp(-length(p) * 4.0));

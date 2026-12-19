@@ -4,7 +4,7 @@
 // model) or the world positions moved into the ball's space.
 // params: x = rotation speed, y = arm twist, z = brightness, w = dust.
 
-// Integer PCG hash on the float's bits, and value noise and fbm on it.
+// Integer PCG hash on the float's bits.
 fn pcg3d(v0: vec3<u32>) -> vec3<u32> {
     var v = v0 * 1664525u + 1013904223u;
     v.x += v.y * v.z;
@@ -21,38 +21,49 @@ fn hash3(p: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(pcg3d(bitcast<vec3<u32>>(p))) / 4294967295.0;
 }
 
-fn noise3(p: vec3<f32>) -> f32 {
+// Value noise with three independent channels for the price of one: every lattice hash
+// already gives three values.
+fn noise3v(p: vec3<f32>) -> vec3<f32> {
     let i = floor(p);
     let f = fract(p);
     let u = f * f * (3.0 - 2.0 * f);
-    let a = mix(hash3(i).x, hash3(i + vec3<f32>(1.0, 0.0, 0.0)).x, u.x);
-    let b = mix(hash3(i + vec3<f32>(0.0, 1.0, 0.0)).x, hash3(i + vec3<f32>(1.0, 1.0, 0.0)).x, u.x);
-    let c = mix(hash3(i + vec3<f32>(0.0, 0.0, 1.0)).x, hash3(i + vec3<f32>(1.0, 0.0, 1.0)).x, u.x);
-    let d = mix(hash3(i + vec3<f32>(0.0, 1.0, 1.0)).x, hash3(i + vec3<f32>(1.0, 1.0, 1.0)).x, u.x);
+    let a = mix(hash3(i), hash3(i + vec3<f32>(1.0, 0.0, 0.0)), u.x);
+    let b = mix(hash3(i + vec3<f32>(0.0, 1.0, 0.0)), hash3(i + vec3<f32>(1.0, 1.0, 0.0)), u.x);
+    let c = mix(hash3(i + vec3<f32>(0.0, 0.0, 1.0)), hash3(i + vec3<f32>(1.0, 0.0, 1.0)), u.x);
+    let d = mix(hash3(i + vec3<f32>(0.0, 1.0, 1.0)), hash3(i + vec3<f32>(1.0, 1.0, 1.0)), u.x);
     return mix(mix(a, b, u.y), mix(c, d, u.y), u.z);
 }
 
-fn fbm3(p0: vec3<f32>) -> f32 {
+// Four octaves of three-channel fbm, scaled to the range five octaves of one channel had.
+fn fbm3v(p0: vec3<f32>) -> vec3<f32> {
     var p = p0;
     var amp = 0.5;
-    var sum = 0.0;
-    for (var i = 0; i < 5; i++) {
-        sum += amp * noise3(p);
+    var sum = vec3<f32>(0.0);
+    for (var i = 0; i < 4; i++) {
+        sum += amp * noise3v(p);
         p = p * 2.03 + vec3<f32>(1.7, 9.2, 4.1);
         amp *= 0.5;
     }
-    return sum;
+    return sum * (0.96875 / 0.9375);
 }
 
 // Light and dust density at point `p` in galaxy space (disk in the XZ plane).
 fn galaxy_light(p: vec3<f32>, t: f32, twist: f32, dust: f32) -> vec3<f32> {
     let r = length(p.xz);
-    let angle = atan2(p.z, p.x);
     let disk = exp(-p.y * p.y * 120.0) * exp(-r * 3.0);
-    let arms = pow(0.5 + 0.5 * cos(2.0 * (angle - log(r + 0.05) * twist) + t), 3.0);
-    let clumps = fbm3(p * 9.0 + vec3<f32>(0.0, t * 0.05, 0.0));
-    let lanes = smoothstep(0.45, 0.75, fbm3(p * 14.0 + 3.0)) * dust * arms;
     let core = exp(-dot(p, p) * 60.0) * 3.0;
+    // Most of a ray runs above or below the thin disk, where the arms add nothing visible:
+    // skip their noise there.
+    if disk < 1e-3 {
+        return vec3<f32>(1.0, 0.75, 0.45) * core;
+    }
+
+    let angle = atan2(p.z, p.x);
+    let arms = pow(0.5 + 0.5 * cos(2.0 * (angle - log(r + 0.05) * twist) + t), 3.0);
+    // One vector fbm: the first channel clumps the stars, the second carves the dust lanes.
+    let field = fbm3v(p * 11.0 + vec3<f32>(0.0, t * 0.05, 0.0));
+    let clumps = field.x;
+    let lanes = smoothstep(0.45, 0.75, field.y) * dust * arms;
     let arm_light = disk * (0.2 + arms * clumps * 2.0) * (1.0 - lanes);
     return vec3<f32>(1.0, 0.75, 0.45) * core + mix(vec3<f32>(0.35, 0.55, 1.0), vec3<f32>(1.0, 0.6, 0.5), exp(-r * 4.0)) * arm_light * 4.0;
 }
@@ -87,11 +98,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     // Tilt the galaxy so the disk shows.
     let tilt = mat3x3<f32>(1.0, 0.0, 0.0, 0.0, 0.94, -0.34, 0.0, 0.34, 0.94);
-    let steps = 64;
+    // Fewer steps, each started at a per-pixel offset, so step bands become fine grain.
+    let steps = 32;
     let dt = (t_exit - t_enter) / f32(steps);
+    let jitter = fract(52.9829189 * fract(dot(in.clip.xy, vec2<f32>(0.06711056, 0.00583715))));
     var light = vec3<f32>(0.0);
     for (var i = 0; i < steps; i++) {
-        let p = eye + rd * (t_enter + (f32(i) + 0.5) * dt);
+        let p = eye + rd * (t_enter + (f32(i) + jitter) * dt);
         light += galaxy_light(tilt * p * 1.2, t, in.params.y, in.params.w) * dt;
     }
 
