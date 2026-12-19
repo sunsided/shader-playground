@@ -57,6 +57,21 @@ fn galaxy_light(p: vec3<f32>, t: f32, twist: f32, dust: f32) -> vec3<f32> {
     return vec3<f32>(1.0, 0.75, 0.45) * core + mix(vec3<f32>(0.35, 0.55, 1.0), vec3<f32>(1.0, 0.6, 0.5), exp(-r * 4.0)) * arm_light * 4.0;
 }
 
+// One layer of point stars on the unit direction `d`: a jittered star per cell, drawn as a
+// gaussian about `pixel` wide (the direction's footprint) so it stays a crisp dot at any
+// distance instead of lighting the whole cell.
+fn star_layer(d: vec3<f32>, scale: f32, pixel: f32, density: f32) -> vec3<f32> {
+    let p = d * scale;
+    let cell = floor(p);
+    let h = hash3(cell);
+    let star = cell + 0.2 + 0.6 * hash3(cell + 31.0);
+    let dist = length(p - star) / scale;
+    let size = pixel * (0.6 + 0.6 * h.y * h.y);
+    let brightness = pow(h.y, 10.0) * 5.0 + 0.12 * h.y;
+    let colour = mix(vec3<f32>(0.65, 0.78, 1.0), vec3<f32>(1.0, 0.82, 0.62), h.z);
+    return colour * brightness * step(h.x, density) * exp(-dist * dist / (size * size));
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let t = scene.eye_time.w * in.params.x;
@@ -82,12 +97,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     // Background stars inside the ball.
     let star_dir = normalize(rd + in.world * 0.2);
-    let star = pow(hash3(floor(star_dir * 140.0)).x, 60.0) * 2.0;
+    let pixel = max(length(fwidth(star_dir)), 1e-4);
+    let star = star_layer(star_dir, 60.0, pixel, 0.25) + star_layer(star_dir, 150.0, pixel, 0.06) * 0.5;
 
     let n0 = normalize(in.normal);
     let view = -rd;
     let n = select(-n0, n0, dot(n0, view) > 0.0);
     let fresnel = pow(1.0 - max(dot(n, view), 0.0), 4.0);
     let glass = vec3<f32>(0.6, 0.7, 0.9) * fresnel * 0.6 + vec3<f32>(3.0) * pow(max(dot(reflect(rd, n), scene.dir_direction.xyz), 0.0), 120.0);
-    return vec4<f32>(light * in.params.z + vec3<f32>(star) + glass, 1.0);
+    return vec4<f32>(light * in.params.z + star + glass, 1.0);
 }
