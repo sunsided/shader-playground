@@ -66,7 +66,10 @@ fn bump_normal(n: vec3<f32>, world: vec3<f32>, uv: vec2<f32>, slope: vec2<f32>) 
     let dp1perp = cross(n, dp1);
     let t = dp2perp * duv1.x + dp1perp * duv2.x;
     let b = dp2perp * duv1.y + dp1perp * duv2.y;
-    let inv = inverseSqrt(max(max(dot(t, t), dot(b, b)), 1e-20));
+    // The frame comes out scaled by dot(n, dp1 x dp2), which is negative on every surface
+    // facing the camera (screen y points down): undo the sign, or bumps turn into dents.
+    let flip = select(1.0, -1.0, dot(n, cross(dp1, dp2)) < 0.0);
+    let inv = flip * inverseSqrt(max(max(dot(t, t), dot(b, b)), 1e-20));
     return normalize(n - (t * slope.x + b * slope.y) * inv);
 }
 
