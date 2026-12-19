@@ -65,6 +65,9 @@ impl Shape {
 pub struct Meshes {
     /// One mesh per [`Shape`], in [`Shape::ALL`] order.
     ids: [MeshId; 4],
+    /// The cube with one quad per face, for scenes of many small blocks: the subdivided
+    /// cube's tiny triangles there make the GPU shade far more pixels than it draws.
+    block: MeshId,
 }
 
 impl Meshes {
@@ -80,9 +83,10 @@ impl Meshes {
             ids: [
                 upload(pane()),
                 upload(sphere()),
-                upload(cube()),
+                upload(cube(24)),
                 upload(torus()),
             ],
+            block: upload(cube(1)),
         }
     }
 
@@ -90,6 +94,12 @@ impl Meshes {
     #[must_use]
     pub fn get(&self, shape: Shape) -> MeshId {
         self.ids[shape.index()]
+    }
+
+    /// The unsubdivided cube: same size, uvs and face layout as [`Shape::Cube`]'s mesh.
+    #[must_use]
+    pub fn block(&self) -> MeshId {
+        self.block
     }
 }
 
@@ -178,11 +188,12 @@ fn sphere() -> Surface {
     }
 }
 
-/// A cube with half-size 0.8, six subdivided faces made from one +Z face turned six ways.
-fn cube() -> Surface {
+/// A cube with half-size 0.8, six faces of `n` by `n` quads made from one +Z face turned
+/// six ways.
+fn cube(n: u16) -> Surface {
     Surface {
-        nu: 24,
-        nv: 24,
+        nu: n,
+        nv: n,
         place: Box::new(|u, v| {
             (
                 [(u * 2.0 - 1.0) * 0.8, (1.0 - v * 2.0) * 0.8, 0.8],
@@ -231,7 +242,7 @@ mod tests {
     /// Every shape is a whole triangle list with unit normals and one barycentric corner set.
     #[test]
     fn shapes_are_valid_triangle_lists() {
-        for surface in [pane(), sphere(), cube(), torus()] {
+        for surface in [pane(), sphere(), cube(24), cube(1), torus()] {
             let vertices = surface.into_triangles();
             assert_eq!(vertices.len() % 3, 0);
             for v in &vertices {

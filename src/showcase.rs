@@ -144,9 +144,9 @@ impl Showcase {
         id
     }
 
-    /// The cube mesh, for scenes built from blocks.
+    /// The cube with one quad per face, for scenes built from many small blocks.
     pub fn cube(&self) -> MeshId {
-        self.meshes.get(Shape::Cube)
+        self.meshes.block()
     }
 
     /// Draw `shape` at the origin with `material`; the first four `values` are its params.
