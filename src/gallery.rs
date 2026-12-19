@@ -38,6 +38,8 @@ pub struct Gallery {
     pub shape: Shape,
     /// Turn the shape slowly while it is not dragged.
     pub spin: bool,
+    /// Without a surface, draw the 3D block diorama instead of the 2D demo scene.
+    pub diorama: bool,
     /// The theme has been installed on the egui context.
     themed: bool,
 }
@@ -58,6 +60,7 @@ impl Gallery {
             pointer_busy: false,
             shape: Shape::default(),
             spin: true,
+            diorama: false,
             themed: false,
         };
         gallery.focus(focus);
@@ -70,10 +73,16 @@ impl Gallery {
         self.editor.open(shader, &self.chain);
     }
 
-    /// Switch to the shape `shader` is built for, if it has one; see [`Shape::preferred`].
+    /// Switch to the stage `shader` is built for: the shape it needs (see
+    /// [`Shape::preferred`]), or the 3D diorama for filters that read the scene's depth.
     pub fn prefer_shape(&mut self, shader: usize) {
         if let Some(shape) = Shape::preferred(CATALOG[shader].id) {
             self.shape = shape;
+        }
+
+        if reads_depth(self.chain.wgsl(shader)) {
+            self.diorama = true;
+            self.chain.surface = None;
         }
     }
 
@@ -108,6 +117,12 @@ impl Gallery {
             .resizable(true)
             .show(ui, |ui| inspector::show(ui, self, fps));
     }
+}
+
+/// Whether a filter's source reads the captured scene depth (`source_tex`).
+#[must_use]
+pub fn reads_depth(wgsl: &str) -> bool {
+    wgsl.contains("source_tex")
 }
 
 /// A faint note in the corner saying how to bring the panels back.

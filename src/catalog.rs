@@ -922,12 +922,13 @@ pub static CATALOG: &[Shader] = &[
         "tiltshift",
         "Tilt-shift",
         Lens,
-        "Miniature look: a sharp band and blur around it.",
+        "Miniature look: a tilted plane of focus that follows the 3D scene's depth.",
         [
             p("focus", 0.0, 1.0, 0.55),
             p("band", 0.0, 0.6, 0.12),
             p("blur", 0.0, 24.0, 10.0),
-            p("saturation", 0.5, 2.0, 1.35)
+            p("saturation", 0.5, 2.0, 1.35),
+            p("tilt", -1.2, 1.2, 0.0)
         ]
     ),
     shader!(

@@ -15,6 +15,7 @@
 //!     src -->|None| f1[filter 1]
 //!     src -->|Some generator| gen[background shader] --> f1
 //!     f1 --> f2[filter 2] --> dots[...] --> window
+//!     depth[captured depth] -.->|source_tex| f1
 //! ```
 
 use game_toolkit::prelude::*;
@@ -48,6 +49,9 @@ pub struct Chain {
     live: Vec<(usize, PostEffectId)>,
     /// `live` no longer matches `source` and `filters`.
     dirty: bool,
+    /// The captured scene positions that depth-aware filters bind as `source_tex`, while a
+    /// 3D stage is drawn; see [`crate::depth`].
+    depth: Option<TextureId>,
 }
 
 impl Chain {
@@ -62,6 +66,7 @@ impl Chain {
             edited: vec![None; CATALOG.len()],
             live: Vec::new(),
             dirty: true,
+            depth: None,
         }
     }
 
@@ -129,6 +134,15 @@ impl Chain {
         self.dirty = true;
     }
 
+    /// Hand depth-aware filters the captured scene positions, or `None` without a 3D stage
+    /// (they then fall back to a screen-space look). Rebuilds when it changes.
+    pub fn set_depth(&mut self, depth: Option<TextureId>) {
+        if self.depth != depth {
+            self.depth = depth;
+            self.dirty = true;
+        }
+    }
+
     /// Bring the registered effects in line with the chain and upload this frame's
     /// parameter blocks.
     pub fn sync(&mut self, gfx: &mut Graphics) {
@@ -155,7 +169,12 @@ impl Chain {
             .chain(self.filters.iter().filter(|l| l.enabled).map(|l| l.shader))
             .collect::<Vec<_>>();
         for shader in order {
-            let effect = build_effect(gfx, shader, self.wgsl(shader), &self.values[shader]);
+            let wgsl = self.wgsl(shader);
+            let mut effect = build_effect(gfx, shader, wgsl, &self.values[shader]);
+            if let Some(depth) = self.depth.filter(|_| crate::gallery::reads_depth(wgsl)) {
+                effect = effect.with_source(depth);
+            }
+
             self.live
                 .push((shader, gfx.add_post_effect(PostStage::Canvas, effect)));
         }

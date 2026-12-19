@@ -132,6 +132,15 @@ fn effect(shader: &Shader, values: &ParamBlock) -> String {
         "let effect = ShaderEffect::with_params(&ctx.gfx, \"{}\", {konst}_WGSL, &params){history};",
         shader.id
     );
+    if super::reads_depth(shader.wgsl) {
+        let _ = writeln!(
+            out,
+            "// Reads the scene depth: bind a texture of view-space positions (xyz, a = 1 where\n\
+             // geometry is), e.g. from the gallery's src/depth.rs, with\n\
+             // `let effect = effect.with_source(positions);` Without it, a screen-space fallback runs."
+        );
+    }
+
     let _ = writeln!(
         out,
         "let id = ctx.gfx.add_post_effect(PostStage::Canvas, effect);"

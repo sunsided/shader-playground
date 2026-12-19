@@ -17,11 +17,15 @@ A browsable, tweakable gallery of WGSL shaders built on
   dissolve, force field, iridescent chrome, soap bubble, neon wireframe,
   vertex-displaced blob, seeing stone, glass, underwater caustics, dichroic
   glass.
-- **6 textures:** wine glass caustics on linen, gingham tablecloth, lace
+- **16 textures:** wine glass caustics on linen, gingham tablecloth, lace
   curtain (vertex-animated), window with a parallax landscape, wood planks,
-  marble.
+  marble, rock, cobblestones, castle wall, brick, sand, dirt floor, clay wall,
+  log cabin, clapboard siding and a mine beam.
 - Surfaces and textures go on a pane, sphere, cube or torus. Drag the stage to
   orbit, scroll to zoom.
+- A 3D diorama of stacked textured blocks (the **3D** box in the chain) gives
+  filters real geometry. Tilt-shift reads its depth: the plane of focus follows
+  the scene and the `tilt` slider turns it like a tilted lens.
 - Backgrounds with `yaw` and `pitch` sliders (sky, ocean, clouds, black hole,
   Mandelbulb) follow the same orbit camera, the way a game feeds its camera
   in. Drag to look around.
@@ -37,6 +41,8 @@ A browsable, tweakable gallery of WGSL shaders built on
 ```sh
 cargo run --release                       # desktop
 cargo run --release -- --shots shots      # screenshot every shader to shots/ and exit
+cargo run --release -- --shots shots --only brick,rock --shape cube --distance 2
+                                          # only some shaders, on one shape, up close
 trunk serve --release                     # browser, http://localhost:8080
 ```
 
@@ -45,7 +51,8 @@ Keys: `H`/`F1` hide the panels, `F12` takes a screenshot (desktop), `Esc` quits.
 Web URL flags:
 
 - `?webgl` forces WebGL2 when WebGPU is missing or broken.
-- `?tour` cycles every shader, so shader errors show up in the console.
+- `?tour` cycles every shader, so shader errors show up in the console;
+  `&only=id,id` limits it to those shaders.
 
 The web build asks for the low-power GPU, because some browsers on dual-GPU
 laptops give a black canvas for the high-performance one.
@@ -91,6 +98,10 @@ How a shader file is written:
 - Post effects cannot see the scene behind a mesh, so screen-space glass
   (rain, frost, lake) is a filter. The glass surfaces refract a built-in
   studio instead.
+- Depth-aware filters read the scene's view-space positions from `source_tex`
+  (`ShaderEffect::with_source`): after the meshes, a custom pass turns the
+  depth buffer into a texture (`src/depth.rs`). Without one, and on WebGL2,
+  where the depth reads back wrong, tilt-shift falls back to a screen band.
 - `Feedback` needs `.with_history()`. Its history is the previous output of
   the whole stage, so filters after it feed back too.
 

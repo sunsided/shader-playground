@@ -10,6 +10,8 @@
 
 mod catalog;
 mod chain;
+mod depth;
+mod diorama;
 mod editor;
 mod gallery;
 mod geometry;
@@ -29,6 +31,8 @@ struct App {
     gallery: Gallery,
     /// Shapes, camera and materials for surface shaders.
     showcase: showcase::Showcase,
+    /// Scene depth for depth-aware filters.
+    depth: depth::DepthCapture,
     /// Smoothed frames per second for the inspector.
     fps: f32,
     /// Catalog tour started with `--shots` or `?tour`.
@@ -47,6 +51,7 @@ impl Game for App {
             ui: Ui::new(&ctx.gfx)?,
             gallery: Gallery::new(),
             showcase,
+            depth: depth::DepthCapture::new(&ctx.gfx),
             fps: 60.0,
             tour,
         })
@@ -76,6 +81,12 @@ impl Game for App {
         self.gallery
             .editor
             .update(&ctx.gfx, &mut self.gallery.chain);
+        // shortcut: on GL (WebGL2) the captured depth reads back wrong, as the toolkit's own
+        // scene effects found, so depth-aware filters keep their screen-space look there.
+        let staged_3d = (self.gallery.diorama || self.gallery.chain.surface.is_some())
+            && ctx.gfx.backend() != wgpu::Backend::Gl;
+        let depth = staged_3d.then(|| self.depth.prepare(&mut ctx.gfx));
+        self.gallery.chain.set_depth(depth);
         // Before the frame begins: a canvas created mid-frame would not be drawn into.
         self.gallery.chain.sync(&mut ctx.gfx);
     }
@@ -85,19 +96,38 @@ impl Game for App {
         let surface = chain
             .surface
             .map(|s| (s, self.showcase.material(&mut ctx.gfx, s, chain.wgsl(s))));
+        let diorama = (surface.is_none() && self.gallery.diorama).then(|| {
+            diorama::shaders()
+                .into_iter()
+                .map(|s| (s, self.showcase.material(&mut ctx.gfx, s, chain.wgsl(s))))
+                .collect::<Vec<_>>()
+        });
         let view = scene_view(ctx, chain.source.is_some());
         let mut painter = frame.painter(&mut ctx.gfx);
-        match surface {
-            Some((shader, material)) => {
+        match (surface, &diorama) {
+            (Some((shader, material)), _) => {
                 scene::backdrop(&mut painter, view);
                 let values = &chain.values[shader];
                 self.showcase
                     .draw(&mut painter, self.gallery.shape, material, values);
             }
-            None => scene::draw(&mut painter, view),
+            (None, Some(materials)) => {
+                scene::backdrop(&mut painter, view);
+                let material = |s: usize| {
+                    materials
+                        .iter()
+                        .find_map(|&(i, m)| (i == s).then_some(m))
+                        .expect("diorama::shaders lists every material it draws")
+                };
+                diorama::draw(&mut painter, self.showcase.cube(), chain, material);
+            }
+            (None, None) => scene::draw(&mut painter, view),
         }
 
         drop(painter);
+        if (surface.is_some() || diorama.is_some()) && ctx.gfx.backend() != wgpu::Backend::Gl {
+            self.depth.record(&mut ctx.gfx, frame);
+        }
 
         let (gallery, fps) = (&mut self.gallery, self.fps);
         self.ui
@@ -163,10 +193,11 @@ fn main() -> Result<()> {
         backends: backends(),
         // Browsers on dual-GPU laptops often give a black canvas for the high-performance
         // adapter; the integrated GPU runs these shaders fine.
+        // `WGPU_POWER_PREF=low` picks the integrated GPU natively, to time shaders there.
         power_preference: if cfg!(target_arch = "wasm32") {
             wgpu::PowerPreference::LowPower
         } else {
-            wgpu::PowerPreference::HighPerformance
+            wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::HighPerformance)
         },
         ..Default::default()
     })

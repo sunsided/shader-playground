@@ -30,10 +30,14 @@ pub fn show(ui: &mut egui::Ui, gallery: &mut Gallery, fps: f32) {
 fn chain(ui: &mut egui::Ui, gallery: &mut Gallery) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("source").small().color(theme::MUTED));
-        let name = gallery
-            .chain
-            .source
-            .map_or("Demo scene", |s| CATALOG[s].name);
+        let name = gallery.chain.source.map_or(
+            if gallery.diorama {
+                "3D diorama"
+            } else {
+                "Demo scene"
+            },
+            |s| CATALOG[s].name,
+        );
         if ui
             .selectable_label(
                 gallery.chain.source.is_some_and(|s| s == gallery.focus),
@@ -53,6 +57,13 @@ fn chain(ui: &mut egui::Ui, gallery: &mut Gallery) {
         {
             gallery.chain.source = None;
             gallery.chain.mark_dirty();
+        }
+
+        if gallery.chain.surface.is_none() {
+            ui.checkbox(&mut gallery.diorama, "3D").on_hover_text(
+                "Stage the 3D block diorama (real depth, for depth-aware filters) instead of \
+                 the 2D demo scene; drag on the stage to orbit",
+            );
         }
 
         let has_camera = gallery

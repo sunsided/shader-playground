@@ -16,6 +16,9 @@ use crate::geometry::Shape;
 /// Frames each shader runs before its screenshot, so time-based effects get going.
 const SETTLE_FRAMES: u32 = 45;
 
+/// Frames after a switch left out of the frame-time average: pipeline builds and uploads.
+const WARMUP_FRAMES: u32 = 15;
+
 /// Progress through the catalog.
 pub struct Tour {
     /// Where screenshots go; `None` on the web, which only cycles.
@@ -30,6 +33,8 @@ pub struct Tour {
     shape: Option<Shape>,
     /// Camera distance to start from; `None` keeps the default.
     pub distance: Option<f32>,
+    /// Seconds spent in the current shader's frames after [`WARMUP_FRAMES`].
+    busy: f32,
 }
 
 impl Tour {
@@ -66,12 +71,18 @@ impl Tour {
         Some(tour)
     }
 
-    /// A tour if the page URL has `?tour`.
+    /// A tour if the page URL has `?tour`; `only=id,id` limits it to those shaders.
     #[cfg(target_arch = "wasm32")]
     #[must_use]
     pub fn from_args() -> Option<Self> {
         let search = web_sys::window()?.location().search().ok()?;
-        search.contains("tour").then(|| Self::new(None, Vec::new()))
+        let only = search
+            .trim_start_matches('?')
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("only="))
+            .map(|ids| ids.split(',').map(str::to_owned).collect())
+            .unwrap_or_default();
+        search.contains("tour").then(|| Self::new(None, only))
     }
 
     /// A tour that has not started yet.
@@ -83,6 +94,7 @@ impl Tour {
             only,
             shape: None,
             distance: None,
+            busy: 0.0,
         }
     }
 
@@ -101,6 +113,10 @@ impl Tour {
         }
 
         self.frames += 1;
+        if self.frames > WARMUP_FRAMES && self.frames <= SETTLE_FRAMES {
+            self.busy += ctx.time.delta.as_secs_f32();
+        }
+
         if self.frames < SETTLE_FRAMES {
             return;
         }
@@ -118,6 +134,9 @@ impl Tour {
 
         // Shoot on one frame, switch on the next: the switch applies before that frame renders.
         if self.frames == SETTLE_FRAMES {
+            #[expect(clippy::cast_precision_loss, reason = "a few dozen frames")]
+            let ms = self.busy * 1000.0 / (SETTLE_FRAMES - WARMUP_FRAMES) as f32;
+            log::info!("tour: {} {ms:.1} ms/frame", CATALOG[self.current].id);
             if let Some(dir) = &self.dir {
                 let path = dir.join(format!(
                     "{:02}_{}.png",
@@ -135,6 +154,7 @@ impl Tour {
     fn show(&mut self, index: usize, gallery: &mut Gallery) {
         self.current = index;
         self.frames = 0;
+        self.busy = 0.0;
         let Some(shader) = CATALOG.get(index) else {
             return;
         };
@@ -149,6 +169,11 @@ impl Tour {
 
         gallery.chain.solo(index);
         gallery.focus(index);
+        gallery.diorama = false;
+        if !shader.category.is_surface() {
+            gallery.prefer_shape(index);
+        }
+
         // Surfaces take turns on every shape, so each shape gets exercised, unless they
         // are built for one.
         if shader.category.is_surface() {
