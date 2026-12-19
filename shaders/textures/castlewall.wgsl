@@ -4,7 +4,8 @@
 // pillowed face, faint diagonal tooling from the mason's chisel and pits where the stone
 // has eroded. Every block takes its tone from a continuous grey-to-buff palette, a few dark
 // or pale outliers, mottled at two scales. The lime mortar sits deep in eroded joints. One
-// height field drives the normal (finite differences), joint occlusion and grime: some
+// height field drives the normal (finite differences; its noise is evaluated once with its
+// gradient and stepped to the taps), joint occlusion and grime: some
 // blocks carry faint rain runs fading down from the joint above, block tops darken under
 // the course above, damp rises from the wall foot with dark algae, and moss and lichen
 // take hold in the joints and on the ledges. Detail fades with the pixel footprint.
@@ -33,9 +34,48 @@ fn noise3(p: vec3<f32>) -> f32 {
     let u = f * f * (3.0 - 2.0 * f);
     let a = mix(hash3(i).x, hash3(i + vec3<f32>(1.0, 0.0, 0.0)).x, u.x);
     let b = mix(hash3(i + vec3<f32>(0.0, 1.0, 0.0)).x, hash3(i + vec3<f32>(1.0, 1.0, 0.0)).x, u.x);
+    // A whole-number z (a planar slice) leaves the upper corners unweighted: skip them.
+    if f.z == 0.0 {
+        return mix(a, b, u.y);
+    }
     let c = mix(hash3(i + vec3<f32>(0.0, 0.0, 1.0)).x, hash3(i + vec3<f32>(1.0, 0.0, 1.0)).x, u.x);
     let d = mix(hash3(i + vec3<f32>(0.0, 1.0, 1.0)).x, hash3(i + vec3<f32>(1.0, 1.0, 1.0)).x, u.x);
     return mix(mix(a, b, u.y), mix(c, d, u.y), u.z);
+}
+
+// noise3 and its gradient (x = value, yzw = d/dp), from the same eight hashes.
+fn noise3d(p: vec3<f32>) -> vec4<f32> {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let du = 6.0 * f * (1.0 - f);
+    let a = hash3(i).x;
+    let b = hash3(i + vec3<f32>(1.0, 0.0, 0.0)).x;
+    let c = hash3(i + vec3<f32>(0.0, 1.0, 0.0)).x;
+    let d = hash3(i + vec3<f32>(1.0, 1.0, 0.0)).x;
+    if f.z == 0.0 {
+        let k = a - b - c + d;
+        let v0 = a + (b - a) * u.x + (c - a) * u.y + k * u.x * u.y;
+        return vec4<f32>(v0, du.xy * vec2<f32>(b - a + k * u.y, c - a + k * u.x), 0.0);
+    }
+    let e = hash3(i + vec3<f32>(0.0, 0.0, 1.0)).x;
+    let f1 = hash3(i + vec3<f32>(1.0, 0.0, 1.0)).x;
+    let g = hash3(i + vec3<f32>(0.0, 1.0, 1.0)).x;
+    let h = hash3(i + vec3<f32>(1.0, 1.0, 1.0)).x;
+    let k1 = b - a;
+    let k2 = c - a;
+    let k3 = e - a;
+    let k4 = a - b - c + d;
+    let k5 = a - c - e + g;
+    let k6 = a - b - e + f1;
+    let k7 = -a + b + c - d + e - f1 - g + h;
+    let v = a + k1 * u.x + k2 * u.y + k3 * u.z + k4 * u.x * u.y + k5 * u.y * u.z + k6 * u.z * u.x + k7 * u.x * u.y * u.z;
+    let gr = du * vec3<f32>(
+        k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z,
+        k2 + k5 * u.z + k4 * u.x + k7 * u.z * u.x,
+        k3 + k6 * u.x + k5 * u.y + k7 * u.x * u.y,
+    );
+    return vec4<f32>(v, gr);
 }
 
 fn fbm3(p0: vec3<f32>) -> f32 {
@@ -75,19 +115,50 @@ fn facing(n: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     return select(-n0, n0, dot(n0, scene.eye_time.xyz - world) > 0.0);
 }
 
-// Signed fbm (mean 0) on a plane whose octaves fade past half a cycle per pixel.
+// Signed fbm (mean 0) on a plane whose octaves fade past half a cycle per pixel; the faded
+// ones are not evaluated.
 fn fbm_aa(p0: vec2<f32>, z: f32, fw: f32, octaves: i32) -> f32 {
     var p = p0;
     var f = 1.0;
     var amp = 0.5;
     var sum = 0.0;
     for (var i = 0; i < octaves; i++) {
+        if f * fw >= 0.5 {
+            break;
+        }
         sum += amp * (noise3(vec3<f32>(p, z)) - 0.5) * (1.0 - smoothstep(0.25, 0.5, f * fw));
         p = mat2x2<f32>(1.6, 1.2, -1.2, 1.6) * p + vec2<f32>(3.1, 7.7);
         f *= 2.0;
         amp *= 0.5;
     }
     return sum;
+}
+
+// fbm_aa and its gradient (x = value, yz = d/dp0).
+fn fbm_aa_d(p0: vec2<f32>, z: f32, fw: f32, octaves: i32) -> vec3<f32> {
+    let rot = mat2x2<f32>(1.6, 1.2, -1.2, 1.6);
+    var p = p0;
+    var m = mat2x2<f32>(1.0, 0.0, 0.0, 1.0);
+    var f = 1.0;
+    var amp = 0.5;
+    var sum = vec3<f32>(0.0);
+    for (var i = 0; i < octaves; i++) {
+        if f * fw >= 0.5 {
+            break;
+        }
+        let n = noise3d(vec3<f32>(p, z));
+        sum += amp * (1.0 - smoothstep(0.25, 0.5, f * fw)) * vec3<f32>(n.x - 0.5, transpose(m) * n.yz);
+        p = rot * p + vec2<f32>(3.1, 7.7);
+        m = rot * m;
+        f *= 2.0;
+        amp *= 0.5;
+    }
+    return sum;
+}
+
+// A layer taken with its gradient (x = value, yz = gradient), a step `dq` away (first order).
+fn at(l: vec3<f32>, dq: vec2<f32>) -> f32 {
+    return l.x + dot(l.yz, dq);
 }
 
 // Rounded box distance (negative inside).
@@ -117,11 +188,79 @@ struct Block {
     local: vec2<f32>,
     half: vec2<f32>,
     id: vec2<f32>,
+    // Height one step `e` along u and along v, for the slope.
+    hx: f32,
+    hy: f32,
 };
 
-// The wall at `q` (course units, v down): which block, its outline and the height.
-fn wall(q0: vec2<f32>, irr: f32, weather: f32, fw: f32) -> Block {
-    let q = q0 + (vec2<f32>(noise3(vec3<f32>(q0 * 0.3, 1.0)), noise3(vec3<f32>(q0 * 0.3, 9.0))) - 0.5) * 0.25 * irr;
+// The noise layers of the wall around one point, each with its gradient in (warped) q.
+struct WallNoise {
+    ragged: vec3<f32>,
+    chip_a: vec3<f32>,
+    chip_b: vec3<f32>,
+    dents: vec3<f32>,
+    grain: vec3<f32>,
+    tool: vec3<f32>,
+    pit_a: vec3<f32>,
+    pit_b: vec3<f32>,
+    mortar: vec3<f32>,
+};
+
+// Height and outline distance of block `s` (centre, half size, turn) at q + dq, with the
+// noise layers taken at q and stepped to first order.
+fn block_h(q: vec2<f32>, dq: vec2<f32>, centre: vec2<f32>, half: vec2<f32>, turn: mat2x2<f32>, s: vec3<f32>, weather: f32, fw: f32, nz: WallNoise) -> vec2<f32> {
+    let local = turn * (q + dq - centre);
+
+    // Outline: mortar joint, worn round arrises, ragged edge and chipped bites.
+    let joint = 0.045 + 0.02 * s.y;
+    let rad = mix(0.02, 0.12, weather) * (0.6 + 0.8 * s.z);
+    var d = sd_round_box(local, half - joint, rad);
+    d += (0.008 + 0.02 * weather) * at(nz.ragged, dq);
+
+    // Face: a soft shoulder into a pillowed face, with its own slight tilt.
+    let inside = max(-d, 0.0);
+    let shoulder = mix(0.05, 0.16, weather);
+    let x = clamp(inside / shoulder, 0.0, 1.0);
+    var face = 0.1 * sqrt(1.0 - (1.0 - x) * (1.0 - x));
+    face -= 0.015 * dot(local / half, local / half);
+    face += dot(local, (s.xz - 0.5) * 0.02);
+    // Chipped arrises: spalls broken off the edge band, a sharp inner rim stepping down
+    // to a rough, flatter scar. Off the face proper, so no pocks line up along the edges.
+    let chip_n = at(nz.chip_a, dq) * 0.75 + at(nz.chip_b, dq) * 0.25;
+    let chip_reach = (0.1 + 0.15 * weather) * smoothstep(0.55, 0.7, chip_n);
+    let chip = (1.0 - smoothstep(chip_reach * 0.7, chip_reach, inside)) * step(0.01, chip_reach);
+    face -= (0.02 + 0.04 * weather) * chip * (1.0 - x * 0.5);
+    // Broad dents and the stone's grain.
+    face += 0.07 * at(nz.dents, dq);
+    face += (0.008 + 0.02 * weather) * at(nz.grain, dq);
+    // Mason's tooling: fine diagonal batter lines, worn away by weathering.
+    let tdir = normalize(vec2<f32>(1.0, select(-1.0, 1.0, s.y > 0.5) * (0.6 + 0.8 * s.z)));
+    let tf = 26.0;
+    let tool = pow(abs(sin(dot(local, tdir) * tf + 3.0 * at(nz.tool, dq))), 3.0);
+    face -= 0.004 * tool * (1.0 - weather * 0.8) * (1.0 - smoothstep(0.15, 0.4, fw * tf * 0.32));
+    // Erosion pits and scaling where the stone is soft.
+    let pit = at(nz.pit_a, dq) * 0.65 + at(nz.pit_b, dq) * 0.35;
+    face -= 0.015 * weather * smoothstep(0.55, 0.85, pit) * (1.0 - smoothstep(0.25, 0.5, fw * 15.0));
+
+    // Mortar: recessed and eroded deeper with weathering.
+    let mortar = -0.06 - 0.05 * weather + 0.03 * at(nz.mortar, dq);
+    let hs = select(mortar - 1.0, face, d < 0.0);
+    let hmax = max(hs, mortar);
+    let k = 0.015;
+    let h = hmax + k * 0.25 * pow(max(k - abs(hs - mortar), 0.0) / k, 2.0);
+    return vec2<f32>(h, d);
+}
+
+// The wall at `q` (course units, v down): which block, its outline and the height, plus the
+// height `e` further along u and along v. The noise is evaluated once with its gradient and
+// stepped to the taps; only the block shape is evaluated at each tap.
+fn wall(q0: vec2<f32>, irr: f32, weather: f32, fw: f32, e: f32) -> Block {
+    let wa = noise3d(vec3<f32>(q0 * 0.3, 1.0));
+    let wb = noise3d(vec3<f32>(q0 * 0.3, 9.0));
+    let q = q0 + (vec2<f32>(wa.x, wb.x) - 0.5) * 0.25 * irr;
+    // How the warp maps a step in q0 into q.
+    let wk = 0.25 * irr * 0.3;
+    let jac = mat2x2<f32>(1.0 + wk * wa.y, wk * wb.y, wk * wa.z, 1.0 + wk * wb.z);
 
     // Courses of varied height, blocks of varied length along each.
     let row = split(q.y, 7.0, 0.55 * irr);
@@ -135,46 +274,32 @@ fn wall(q0: vec2<f32>, irr: f32, weather: f32, fw: f32) -> Block {
     let half = vec2<f32>((col.z - col.y) * 0.5 * len, (row.z - row.y) * 0.5);
     // Irregular blocks sit a little askew.
     let ang = (s.x - 0.5) * 0.06 * irr;
-    let local = mat2x2<f32>(cos(ang), sin(ang), -sin(ang), cos(ang)) * (q - centre);
+    let turn = mat2x2<f32>(cos(ang), sin(ang), -sin(ang), cos(ang));
+    let local = turn * (q - centre);
 
-    // Outline: mortar joint, worn round arrises, ragged edge and chipped bites.
-    let joint = 0.045 + 0.02 * s.y;
-    let rad = mix(0.02, 0.12, weather) * (0.6 + 0.8 * s.z);
-    var d = sd_round_box(local, half - joint, rad);
-    d += (0.008 + 0.02 * weather) * fbm_aa(q * 2.5, s.x * 50.0, fw * 2.5, 3);
+    var nz: WallNoise;
+    nz.ragged = fbm_aa_d(q * 2.5, s.x * 50.0, fw * 2.5, 3) * vec3<f32>(1.0, 2.5, 2.5);
+    // Chips only bite into the edge band; deeper inside they are never reached.
+    let edge_dist = -sd_round_box(local, half, 0.0);
+    if edge_dist < 0.45 {
+        nz.chip_a = noise3d(vec3<f32>(q * 2.2, s.y * 50.0)).xyz * vec3<f32>(1.0, 2.2, 2.2);
+        nz.chip_b = noise3d(vec3<f32>(q * 9.0, s.y * 50.0)).xyz * vec3<f32>(1.0, 9.0, 9.0);
+    }
+    nz.dents = fbm_aa_d(q * 1.1, s.z * 70.0, fw * 1.1, 4) * vec3<f32>(1.0, 1.1, 1.1);
+    nz.grain = fbm_aa_d(q * 9.0, s.x * 30.0, fw * 9.0, 3) * vec3<f32>(1.0, 9.0, 9.0);
+    if fw * 26.0 * 0.32 < 0.4 {
+        nz.tool = noise3d(vec3<f32>(q * 4.0, 2.0)).xyz * vec3<f32>(1.0, 4.0, 4.0);
+    }
+    if fw * 15.0 < 0.5 && weather > 0.0 {
+        nz.pit_a = noise3d(vec3<f32>(q * 7.0, s.x * 13.0)).xyz * vec3<f32>(1.0, 7.0, 7.0);
+        nz.pit_b = noise3d(vec3<f32>(q * 15.0, 5.0)).xyz * vec3<f32>(1.0, 15.0, 15.0);
+    }
+    nz.mortar = fbm_aa_d(q * 6.0, 3.0, fw * 6.0, 3) * vec3<f32>(1.0, 6.0, 6.0);
 
-    // Face: a soft shoulder into a pillowed face, with its own slight tilt.
-    let inside = max(-d, 0.0);
-    let shoulder = mix(0.05, 0.16, weather);
-    let x = clamp(inside / shoulder, 0.0, 1.0);
-    var face = 0.1 * sqrt(1.0 - (1.0 - x) * (1.0 - x));
-    face -= 0.015 * dot(local / half, local / half);
-    face += dot(local, (s.xz - 0.5) * 0.02);
-    // Chipped arrises: spalls broken off the edge band, a sharp inner rim stepping down
-    // to a rough, flatter scar. Off the face proper, so no pocks line up along the edges.
-    let chip_n = noise3(vec3<f32>(q * 2.2, s.y * 50.0)) * 0.75 + noise3(vec3<f32>(q * 9.0, s.y * 50.0)) * 0.25;
-    let chip_reach = (0.1 + 0.15 * weather) * smoothstep(0.55, 0.7, chip_n);
-    let chip = (1.0 - smoothstep(chip_reach * 0.7, chip_reach, inside)) * step(0.01, chip_reach);
-    face -= (0.02 + 0.04 * weather) * chip * (1.0 - x * 0.5);
-    // Broad dents and the stone's grain.
-    face += 0.07 * fbm_aa(q * 1.1, s.z * 70.0, fw * 1.1, 4);
-    face += (0.008 + 0.02 * weather) * fbm_aa(q * 9.0, s.x * 30.0, fw * 9.0, 3);
-    // Mason's tooling: fine diagonal batter lines, worn away by weathering.
-    let tdir = normalize(vec2<f32>(1.0, select(-1.0, 1.0, s.y > 0.5) * (0.6 + 0.8 * s.z)));
-    let tf = 26.0;
-    let tool = pow(abs(sin(dot(local, tdir) * tf + 3.0 * noise3(vec3<f32>(q * 4.0, 2.0)))), 3.0);
-    face -= 0.004 * tool * (1.0 - weather * 0.8) * (1.0 - smoothstep(0.15, 0.4, fw * tf * 0.32));
-    // Erosion pits and scaling where the stone is soft.
-    let pit = noise3(vec3<f32>(q * 7.0, s.x * 13.0)) * 0.65 + noise3(vec3<f32>(q * 15.0, 5.0)) * 0.35;
-    face -= 0.015 * weather * smoothstep(0.55, 0.85, pit) * (1.0 - smoothstep(0.25, 0.5, fw * 15.0));
-
-    // Mortar: recessed and eroded deeper with weathering.
-    let mortar = -0.06 - 0.05 * weather + 0.03 * fbm_aa(q * 6.0, 3.0, fw * 6.0, 3);
-    let hs = select(mortar - 1.0, face, d < 0.0);
-    let hmax = max(hs, mortar);
-    let k = 0.015;
-    let h = hmax + k * 0.25 * pow(max(k - abs(hs - mortar), 0.0) / k, 2.0);
-    return Block(h, d, local + vec2<f32>(0.0, half.y), half, id);
+    let c = block_h(q, vec2<f32>(0.0), centre, half, turn, s, weather, fw, nz);
+    let hx = block_h(q, jac * vec2<f32>(e, 0.0), centre, half, turn, s, weather, fw, nz).x;
+    let hy = block_h(q, jac * vec2<f32>(0.0, e), centre, half, turn, s, weather, fw, nz).x;
+    return Block(c.x, c.y, local + vec2<f32>(0.0, half.y), half, id, hx, hy);
 }
 
 // An overcast sky with the sun, for the faint sheen on damp stone.
@@ -213,10 +338,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let view = normalize(scene.eye_time.xyz - in.world);
 
     let e = clamp(fw * 0.6, 0.003, 0.05);
-    let b = wall(q, irr, weather, fw);
-    let hx = wall(q + vec2<f32>(e, 0.0), irr, weather, fw).h;
-    let hy = wall(q + vec2<f32>(0.0, e), irr, weather, fw).h;
-    let slope = vec2<f32>(hx - b.h, hy - b.h) / e;
+    let b = wall(q, irr, weather, fw, e);
+    let slope = vec2<f32>(b.hx - b.h, b.hy - b.h) / e;
     let n = bump_normal(n_geo, in.world, in.uv, slope);
     let kappa = length(fwidth(n));
     let s = hash3(vec3<f32>(b.id, 13.0));
@@ -240,7 +363,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Darker grime settles in the hollows of the face.
     tone *= 1.0 - 0.35 * smoothstep(0.0, -0.06, b.h - 0.08);
     let grain_fade = 1.0 - smoothstep(0.25, 0.5, fw * 40.0);
-    tone *= 1.0 + 0.12 * (noise3(vec3<f32>(q * 40.0, s.x)) - 0.5) * grain_fade;
+    if grain_fade > 0.0 {
+        tone *= 1.0 + 0.12 * (noise3(vec3<f32>(q * 40.0, s.x)) - 0.5) * grain_fade;
+    }
     // Worn arrises catch the light; pits hold dirt.
     let arris = 1.0 - smoothstep(0.0, 0.08, -b.d);
     tone *= 1.0 + 0.03 * arris * stone;
@@ -257,10 +382,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Rain streaks: on some blocks only, water runs off the joint above and down the face,
     // in a few narrow runs that start at the top edge and fade downward. Low contrast.
     let wet_block = step(0.55, o.y);
-    let run = smoothstep(0.55, 0.8, noise3(vec3<f32>(q.x * 9.0, b.id.y * 3.1, o.y * 20.0)) + 0.1 * noise3(vec3<f32>(q * 3.0, 5.0)));
-    let fade = exp(-b.local.y / (0.25 + 0.6 * o.z));
-    let streak = run * fade * wet_block * weather * stone;
-    albedo *= 1.0 - 0.1 * streak;
+    if wet_block * weather * stone > 0.0 {
+        let run = smoothstep(0.55, 0.8, noise3(vec3<f32>(q.x * 9.0, b.id.y * 3.1, o.y * 20.0)) + 0.1 * noise3(vec3<f32>(q * 3.0, 5.0)));
+        let fade = exp(-b.local.y / (0.25 + 0.6 * o.z));
+        let streak = run * fade * wet_block * weather * stone;
+        albedo *= 1.0 - 0.1 * streak;
+    }
     // Rising damp: the wall foot is darker and greener, in a ragged tide line.
     let foot = clamp((0.35 - in.world.y) / 1.2, 0.0, 1.0);
     let tide = smoothstep(0.0, 0.15, foot + (fbm3(vec3<f32>(q * 0.9, 17.0)) - 0.5) * 0.4 - 0.15);
@@ -268,20 +395,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     albedo = mix(albedo, albedo * vec3<f32>(0.45, 0.55, 0.35), algae * 0.8);
 
     // Lichen spots on the faces.
-    let lich_n = noise3(vec3<f32>(q * 5.0, 44.0)) * 0.6 + noise3(vec3<f32>(q * 13.0, 45.0)) * 0.4;
     let lich_patch = smoothstep(0.55, 0.75, fbm3(vec3<f32>(q * 0.7, 31.0)) + 0.1 * weather);
-    let lichen = smoothstep(0.66, 0.7, lich_n + 0.2 * lich_patch) * lich_patch * stone * weather;
-    albedo = mix(albedo, vec3<f32>(0.4, 0.42, 0.33) * (0.8 + 0.4 * lich_n), lichen * 0.8);
+    if lich_patch * stone * weather > 0.0 {
+        let lich_n = noise3(vec3<f32>(q * 5.0, 44.0)) * 0.6 + noise3(vec3<f32>(q * 13.0, 45.0)) * 0.4;
+        let lichen = smoothstep(0.66, 0.7, lich_n + 0.2 * lich_patch) * lich_patch * stone * weather;
+        albedo = mix(albedo, vec3<f32>(0.4, 0.42, 0.33) * (0.8 + 0.4 * lich_n), lichen * 0.8);
+    }
 
     // Moss: in the joints and along the ledges at the top of each block, thicker low down.
     let moss_patch = fbm3(vec3<f32>(q * 0.8, 51.0)) + 0.25 * foot;
-    let moss_tuft = fbm_aa(q * 28.0, 9.0, fw * 28.0, 2);
     let ledge = (1.0 - smoothstep(0.0, 0.18, b.local.y)) * 0.6;
-    let moss_where = max(1.0 - stone, ledge) + moss_tuft * 0.25;
-    let moss = smoothstep(0.55, 0.65, moss_where * (0.2 + moss_patch) + moss_amt * 0.45 - 0.45)
-        * smoothstep(0.0, 0.15, moss_amt);
-    let moss_col = vec3<f32>(0.05, 0.08, 0.025) * (1.0 + 1.4 * moss_tuft) * (0.8 + 0.4 * moss_patch);
-    albedo = mix(albedo, moss_col, moss);
+    var moss = 0.0;
+    // The tuft adds at most 0.1 to `moss_where`: skip it where moss cannot reach.
+    if (max(1.0 - stone, ledge) + 0.1) * (0.2 + moss_patch) + moss_amt * 0.45 - 0.45 > 0.55 && moss_amt > 0.0 {
+        let moss_tuft = fbm_aa(q * 28.0, 9.0, fw * 28.0, 2);
+        let moss_where = max(1.0 - stone, ledge) + moss_tuft * 0.25;
+        moss = smoothstep(0.55, 0.65, moss_where * (0.2 + moss_patch) + moss_amt * 0.45 - 0.45)
+            * smoothstep(0.0, 0.15, moss_amt);
+        let moss_col = vec3<f32>(0.05, 0.08, 0.025) * (1.0 + 1.4 * moss_tuft) * (0.8 + 0.4 * moss_patch);
+        albedo = mix(albedo, moss_col, moss);
+    }
 
     // Roughness: dry stone, rougher mortar, damp foot slightly glossy.
     var r = 0.82 + 0.1 * (s.x - 0.5);

@@ -6,7 +6,8 @@
 // darkened by grime and occlusion, never black. Sediment strata run through the stone at a
 // dip, bent by domain warp; harder layers stand proud and the softer ones erode into
 // grooves, each with its own buff/grey tone. A height field (warped strata, ridged chunks,
-// grain) gives the normal by a 4-tap tetrahedral gradient and drives cavity occlusion.
+// grain) gives the normal by finite differences along the axes (its noise is evaluated
+// once with its gradient and stepped to the taps) and drives cavity occlusion.
 // Quartz and mica flecks speckle the grain; lichen rosettes (grey-green and orange, many
 // small and a few big, raised a little at the margin) settle mostly on up-facing stone,
 // moss in hollows; the underside is damper and darker. Detail fades with the pixel
@@ -36,9 +37,48 @@ fn noise3(p: vec3<f32>) -> f32 {
     let u = f * f * (3.0 - 2.0 * f);
     let a = mix(hash3(i).x, hash3(i + vec3<f32>(1.0, 0.0, 0.0)).x, u.x);
     let b = mix(hash3(i + vec3<f32>(0.0, 1.0, 0.0)).x, hash3(i + vec3<f32>(1.0, 1.0, 0.0)).x, u.x);
+    // A whole-number z (a planar slice) leaves the upper corners unweighted: skip them.
+    if f.z == 0.0 {
+        return mix(a, b, u.y);
+    }
     let c = mix(hash3(i + vec3<f32>(0.0, 0.0, 1.0)).x, hash3(i + vec3<f32>(1.0, 0.0, 1.0)).x, u.x);
     let d = mix(hash3(i + vec3<f32>(0.0, 1.0, 1.0)).x, hash3(i + vec3<f32>(1.0, 1.0, 1.0)).x, u.x);
     return mix(mix(a, b, u.y), mix(c, d, u.y), u.z);
+}
+
+// noise3 and its gradient (x = value, yzw = d/dp), from the same eight hashes.
+fn noise3d(p: vec3<f32>) -> vec4<f32> {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let du = 6.0 * f * (1.0 - f);
+    let a = hash3(i).x;
+    let b = hash3(i + vec3<f32>(1.0, 0.0, 0.0)).x;
+    let c = hash3(i + vec3<f32>(0.0, 1.0, 0.0)).x;
+    let d = hash3(i + vec3<f32>(1.0, 1.0, 0.0)).x;
+    if f.z == 0.0 {
+        let k = a - b - c + d;
+        let v0 = a + (b - a) * u.x + (c - a) * u.y + k * u.x * u.y;
+        return vec4<f32>(v0, du.xy * vec2<f32>(b - a + k * u.y, c - a + k * u.x), 0.0);
+    }
+    let e = hash3(i + vec3<f32>(0.0, 0.0, 1.0)).x;
+    let f1 = hash3(i + vec3<f32>(1.0, 0.0, 1.0)).x;
+    let g = hash3(i + vec3<f32>(0.0, 1.0, 1.0)).x;
+    let h = hash3(i + vec3<f32>(1.0, 1.0, 1.0)).x;
+    let k1 = b - a;
+    let k2 = c - a;
+    let k3 = e - a;
+    let k4 = a - b - c + d;
+    let k5 = a - c - e + g;
+    let k6 = a - b - e + f1;
+    let k7 = -a + b + c - d + e - f1 - g + h;
+    let v = a + k1 * u.x + k2 * u.y + k3 * u.z + k4 * u.x * u.y + k5 * u.y * u.z + k6 * u.z * u.x + k7 * u.x * u.y * u.z;
+    let gr = du * vec3<f32>(
+        k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z,
+        k2 + k5 * u.z + k4 * u.x + k7 * u.z * u.x,
+        k3 + k6 * u.x + k5 * u.y + k7 * u.x * u.y,
+    );
+    return vec4<f32>(v, gr);
 }
 
 fn fbm3(p0: vec3<f32>) -> f32 {
@@ -74,6 +114,9 @@ fn fbm_aa(p0: vec3<f32>, fw: f32, octaves: i32) -> f32 {
     var amp = 0.5;
     var sum = 0.0;
     for (var i = 0; i < octaves; i++) {
+        if f * fw >= 0.5 {
+            break;
+        }
         sum += amp * (noise3(p) - 0.5) * (1.0 - smoothstep(0.25, 0.5, f * fw));
         p = ROT * p * 1.03 + vec3<f32>(1.7, 9.2, 4.1);
         f *= 2.06;
@@ -82,60 +125,123 @@ fn fbm_aa(p0: vec3<f32>, fw: f32, octaves: i32) -> f32 {
     return sum;
 }
 
-// Ridged fbm: sharp creases where the noise crosses its mean, rounded hollows between.
-fn ridged(p0: vec3<f32>, fw: f32) -> f32 {
+// fbm_aa and its gradient (x = value, yzw = d/dp0).
+fn fbm_aa_d(p0: vec3<f32>, fw: f32, octaves: i32) -> vec4<f32> {
     var p = p0;
+    var m = mat3x3<f32>(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0);
     var f = 1.0;
     var amp = 0.5;
-    var sum = 0.0;
-    for (var i = 0; i < 4; i++) {
-        let r = 1.0 - abs(noise3(p) * 2.0 - 1.0);
-        sum += amp * (r * r * r - 0.3) * (1.0 - smoothstep(0.25, 0.5, f * fw));
-        p = ROT * p * 1.06 + vec3<f32>(5.3, 1.1, 7.7);
-        f *= 2.12;
+    var sum = vec4<f32>(0.0);
+    for (var i = 0; i < octaves; i++) {
+        if f * fw >= 0.5 {
+            break;
+        }
+        let n = noise3d(p);
+        sum += amp * (1.0 - smoothstep(0.25, 0.5, f * fw)) * vec4<f32>(n.x - 0.5, transpose(m) * n.yzw);
+        p = ROT * p * 1.03 + vec3<f32>(1.7, 9.2, 4.1);
+        m = ROT * m * 1.03;
+        f *= 2.06;
         amp *= 0.5;
     }
     return sum;
 }
 
+// A layer taken with its gradient (x = value, yzw = gradient), a step `d` away (first order).
+fn at(l: vec4<f32>, d: vec3<f32>) -> f32 {
+    return l.x + dot(l.yzw, d);
+}
+
 /// The strata axis: bedding planes dip about 20 degrees.
 const BED: vec3<f32> = vec3<f32>(0.33, 0.94, 0.08);
 
-// The strata coordinate: layer index grows across the bedding. The rock is folded by a
-// vector warp and the beds vary in thickness.
-fn strata_coord(p: vec3<f32>) -> f32 {
+// The noise layers of the stone's height around one point, each with its gradient in p:
+// the strata coordinate (layer index grows across the bedding), the four ridged octaves,
+// the smooth relief and the pits.
+struct RockNoise {
+    s: vec4<f32>,
+    r0: vec4<f32>,
+    r1: vec4<f32>,
+    r2: vec4<f32>,
+    r3: vec4<f32>,
+    relief: vec4<f32>,
+    pit: vec4<f32>,
+};
+
+fn rock_noise(p: vec3<f32>, fw: f32, rough: f32) -> RockNoise {
+    var o: RockNoise;
+    // The strata coordinate: the rock is folded by a vector warp and the beds vary in
+    // thickness.
     let q = p * 0.9;
-    let w = vec3<f32>(noise3(q), noise3(q + vec3<f32>(17.1, 3.3, 8.2)), noise3(q + vec3<f32>(5.7, 29.4, 13.6))) - 0.5;
-    let s = dot(p + w * 0.9, BED) * 3.0;
+    let wa = noise3d(q);
+    let wb = noise3d(q + vec3<f32>(17.1, 3.3, 8.2));
+    let wc = noise3d(q + vec3<f32>(5.7, 29.4, 13.6));
+    let w = vec3<f32>(wa.x, wb.x, wc.x) - 0.5;
+    let s0 = dot(p + w * 0.9, BED) * 3.0;
+    let gs0 = 3.0 * (BED + 0.9 * 0.9 * (wa.yzw * BED.x + wb.yzw * BED.y + wc.yzw * BED.z));
     // Monotonic thickness variation: some beds thin, some thick.
-    return s + 0.3 * sin(s * 1.7 + 2.0 * noise3(p * 0.6 + 40.0));
+    let th = noise3d(p * 0.6 + 40.0);
+    let arg = s0 * 1.7 + 2.0 * th.x;
+    o.s = vec4<f32>(s0 + 0.3 * sin(arg), gs0 + 0.3 * cos(arg) * (1.7 * gs0 + 2.0 * 0.6 * th.yzw));
+
+    // Ridged octaves: sharp creases where the noise crosses its mean, rounded hollows
+    // between; only the noise is kept here, the crease is shaped per tap.
+    var rp = p * 1.2;
+    var m = mat3x3<f32>(1.2, 0.0, 0.0, 0.0, 1.2, 0.0, 0.0, 0.0, 1.2);
+    var f = 1.0;
+    for (var i = 0; i < 4; i++) {
+        if f * fw * 1.2 >= 0.5 {
+            break;
+        }
+        let n = noise3d(rp);
+        let l = vec4<f32>(n.x, transpose(m) * n.yzw);
+        if i == 0 {
+            o.r0 = l;
+        } else if i == 1 {
+            o.r1 = l;
+        } else if i == 2 {
+            o.r2 = l;
+        } else {
+            o.r3 = l;
+        }
+        rp = ROT * rp * 1.06 + vec3<f32>(5.3, 1.1, 7.7);
+        m = ROT * m * 1.06;
+        f *= 2.12;
+    }
+
+    let fa = fbm_aa_d(p * 4.0, fw * 4.0, 3);
+    let fb = fbm_aa_d(p * 21.0, fw * 21.0, 3);
+    o.relief = 0.08 * (0.3 + rough) * vec4<f32>(fa.x, fa.yzw * 4.0) + 0.014 * (0.3 + rough) * vec4<f32>(fb.x, fb.yzw * 21.0);
+    // Pits where softer grains weathered out.
+    if fw * 21.0 < 0.5 {
+        let pa = noise3d(p * 13.0);
+        let pb = noise3d(ROT * p * 21.0);
+        o.pit = vec4<f32>(pa.x * 0.6 + pb.x * 0.4, pa.yzw * (13.0 * 0.6) + transpose(ROT) * pb.yzw * (21.0 * 0.4));
+    }
+    return o;
 }
 
-// Height of the stone surface in stone units (strata erosion, chunky relief, grain).
-fn height(p: vec3<f32>, fw: f32, strata: f32, rough: f32) -> f32 {
-    let s = strata_coord(p);
+// One ridged octave's share at weight `amp`, fading past half a cycle per pixel.
+fn ridge(n: f32, amp: f32, f: f32, fw: f32) -> f32 {
+    let r = 1.0 - abs(n * 2.0 - 1.0);
+    return amp * (r * r * r - 0.3) * (1.0 - smoothstep(0.25, 0.5, f * fw));
+}
+
+// Height of the stone surface in stone units (strata erosion, chunky relief, grain) at
+// p + d, from the layers taken at p.
+fn height_at(d: vec3<f32>, nz: RockNoise, fw: f32, strata: f32, rough: f32) -> f32 {
+    let s = at(nz.s, d);
     let layer = fract(s);
     let hard = hash3(vec3<f32>(floor(s), 3.0, 1.0)).x;
     // Harder layers protrude; the boundary between layers weathers into a groove.
     var h = strata * 0.06 * hard;
     h -= strata * 0.07 * pow(abs(cos(layer * 3.14159)), 10.0);
-    h += 0.12 * (0.4 + rough) * ridged(p * 1.2, fw * 1.2);
-    h += 0.08 * (0.3 + rough) * fbm_aa(p * 4.0, fw * 4.0, 3);
-    h += 0.014 * (0.3 + rough) * fbm_aa(p * 21.0, fw * 21.0, 3);
-    // Pits where softer grains weathered out.
-    let pit = noise3(p * 13.0) * 0.6 + noise3(ROT * p * 21.0) * 0.4;
-    h -= 0.008 * smoothstep(0.66, 0.76, pit) * (1.0 - smoothstep(0.25, 0.5, fw * 21.0));
+    let rfw = fw * 1.2;
+    let rsum = ridge(at(nz.r0, d), 0.5, 1.0, rfw) + ridge(at(nz.r1, d), 0.25, 2.12, rfw)
+        + ridge(at(nz.r2, d), 0.125, 2.12 * 2.12, rfw) + ridge(at(nz.r3, d), 0.0625, 2.12 * 2.12 * 2.12, rfw);
+    h += 0.12 * (0.4 + rough) * rsum;
+    h += at(nz.relief, d);
+    h -= 0.008 * smoothstep(0.66, 0.76, at(nz.pit, d)) * (1.0 - smoothstep(0.25, 0.5, fw * 21.0));
     return h;
-}
-
-// Gradient of `height` by four taps on a tetrahedron (iq).
-fn height_grad(p: vec3<f32>, e: f32, fw: f32, strata: f32, rough: f32) -> vec3<f32> {
-    let k = vec2<f32>(1.0, -1.0);
-    let g = k.xyy * height(p + k.xyy * e, fw, strata, rough)
-        + k.yyx * height(p + k.yyx * e, fw, strata, rough)
-        + k.yxy * height(p + k.yxy * e, fw, strata, rough)
-        + k.xxx * height(p + k.xxx * e, fw, strata, rough);
-    return g / (4.0 * e);
 }
 
 // Fracture cells: distance to the nearest cell border, whether that border is an open
@@ -149,42 +255,62 @@ struct Cells {
     dir: vec3<f32>,
 };
 
+// Offset -1, 0 or 1 for loop index 0..2, the middle first so the search tightens early.
+fn ord3(i: i32) -> f32 {
+    return select(select(-1.0, 1.0, i == 2), 0.0, i == 0);
+}
+
+// Squared distance from the origin to the box `lo..lo + 0.7`, where a cell's jittered
+// point can lie: no point there can be nearer.
+fn box_dist2(lo: vec3<f32>) -> f32 {
+    let d = max(max(lo, -(lo + 0.7)), vec3<f32>(0.0));
+    return dot(d, d);
+}
+
 fn cells(p: vec3<f32>) -> Cells {
     let ip = floor(p);
     let fp = fract(p);
     var best = 1e9;
     var mr = vec3<f32>(0.0);
     var mc = vec3<f32>(0.0);
-    for (var z = -1; z <= 1; z++) {
-        for (var y = -1; y <= 1; y++) {
-            for (var x = -1; x <= 1; x++) {
-                let c = vec3<f32>(f32(x), f32(y), f32(z));
-                let r = c + 0.15 + 0.7 * hash3(ip + c) - fp;
-                let d = dot(r, r);
-                if d < best {
-                    best = d;
-                    mr = r;
-                    mc = c;
+    for (var z = 0; z < 3; z++) {
+        for (var y = 0; y < 3; y++) {
+            for (var x = 0; x < 3; x++) {
+                let c = vec3<f32>(ord3(x), ord3(y), ord3(z));
+                // Cells that cannot hold a nearer point are not hashed.
+                if box_dist2(c + 0.15 - fp) < best {
+                    let r = c + 0.15 + 0.7 * hash3(ip + c) - fp;
+                    let d = dot(r, r);
+                    if d < best {
+                        best = d;
+                        mr = r;
+                        mc = c;
+                    }
                 }
             }
         }
     }
     // Second pass: true distance to the border with each neighbour (iq's voronoi lines).
+    // A neighbour at distance D lies at least (D - |mr|) / 2 from the border, so far ones
+    // are skipped.
+    let mlen = sqrt(best);
     var border = 1e9;
     var other = vec3<f32>(0.0);
     var dir = vec3<f32>(0.0, 1.0, 0.0);
-    for (var z = -1; z <= 1; z++) {
-        for (var y = -1; y <= 1; y++) {
-            for (var x = -1; x <= 1; x++) {
-                let c = mc + vec3<f32>(f32(x), f32(y), f32(z));
-                let r = c + 0.15 + 0.7 * hash3(ip + c) - fp;
-                let dr = r - mr;
-                if dot(dr, dr) > 1e-5 {
-                    let d = dot(0.5 * (mr + r), normalize(dr));
-                    if d < border {
-                        border = d;
-                        other = ip + c;
-                        dir = normalize(dr);
+    for (var z = 0; z < 3; z++) {
+        for (var y = 0; y < 3; y++) {
+            for (var x = 0; x < 3; x++) {
+                let c = mc + vec3<f32>(ord3(x), ord3(y), ord3(z));
+                if x + y + z > 0 && sqrt(box_dist2(c + 0.15 - fp)) - mlen < 2.0 * border {
+                    let r = c + 0.15 + 0.7 * hash3(ip + c) - fp;
+                    let dr = r - mr;
+                    if dot(dr, dr) > 1e-5 {
+                        let d = dot(0.5 * (mr + r), normalize(dr));
+                        if d < border {
+                            border = d;
+                            other = ip + c;
+                            dir = normalize(dr);
+                        }
                     }
                 }
             }
@@ -226,29 +352,43 @@ struct Rosette {
     kind: f32,
 };
 
-fn rosettes(p: vec3<f32>) -> Rosette {
+// Only cells within `reach` of p are searched: see `rosette_reach`.
+fn rosettes(p: vec3<f32>, reach: f32) -> Rosette {
     let ip = floor(p);
     let fp = fract(p);
-    var best = Rosette(vec3<f32>(1e3), 0.0, 0.0);
     var best_d = 1e9;
-    for (var z = -1; z <= 1; z++) {
-        for (var y = -1; y <= 1; y++) {
-            for (var x = -1; x <= 1; x++) {
-                let c = vec3<f32>(f32(x), f32(y), f32(z));
-                let hc = hash3(ip + c + vec3<f32>(41.0));
-                let rel = fp - c - hc;
-                // Power-law sizes: many small rosettes, a few big ones.
-                let r = 0.04 + 0.45 * hc.x * hc.x * hc.x * hc.x;
-                // The nearest edge wins, not the nearest centre, so rosettes overlap well.
-                let d = length(rel) - r;
-                if d < best_d {
-                    best_d = d;
-                    best = Rosette(rel, r, hc.z);
+    var best_c = vec3<f32>(0.0);
+    for (var z = 0; z < 3; z++) {
+        for (var y = 0; y < 3; y++) {
+            for (var x = 0; x < 3; x++) {
+                let c = vec3<f32>(ord3(x), ord3(y), ord3(z));
+                // The centre lies in c..c+1 and no radius exceeds 0.49: skip cells that
+                // cannot beat the best edge so far.
+                let bx = max(max(c - fp, fp - c - 1.0), vec3<f32>(0.0));
+                if length(bx) - 0.49 < best_d && length(bx) < reach {
+                    let hc = hash3(ip + c + vec3<f32>(41.0));
+                    // Power-law sizes: many small rosettes, a few big ones.
+                    let r = 0.04 + 0.45 * hc.x * hc.x * hc.x * hc.x;
+                    // The nearest edge wins, not the nearest centre, so rosettes overlap well.
+                    let d = length(fp - c - hc) - r;
+                    if d < best_d {
+                        best_d = d;
+                        best_c = c;
+                    }
                 }
             }
         }
     }
-    return best;
+    let hc = hash3(ip + best_c + vec3<f32>(41.0));
+    return Rosette(fp - best_c - hc, 0.04 + 0.45 * hc.x * hc.x * hc.x * hc.x, hc.z);
+}
+
+// How far a rosette's cell may lie and still matter, for rosettes grown by `g` and a
+// footprint `fw`. A lobed margin reaches 1.3 g r (r <= 0.49), so farther rosettes never
+// cover p; and one that far is never nearer by edge than a rosette that does cover p (its
+// edge distance is at least reach - 0.49), so leaving it out changes nothing drawn.
+fn rosette_reach(g: f32, fw: f32) -> f32 {
+    return select(0.45 + 0.052 * g, 0.637 * g, 1.3 * g >= 1.0) + fw;
 }
 
 // Lichen cover from one rosette field: cover, growing rim (0..1), species, and the slope of
@@ -263,6 +403,10 @@ struct Lichen {
 
 fn lichen_layer(ros: Rosette, grow: f32, fw: f32, seed: f32) -> Lichen {
     let r = ros.r * grow;
+    // Lobes stretch the margin by at most 30 %: beyond that nothing shows.
+    if length(ros.rel) - 1.3 * r >= fw {
+        return Lichen(0.0, 0.0, ros.kind, vec3<f32>(0.0));
+    }
     let dir = ros.rel / max(length(ros.rel), 1e-4);
     let lobes = noise3(dir * 2.2 + vec3<f32>(ros.kind * 97.0 + seed)) - 0.5;
     let d = length(ros.rel) - r * (1.0 + 0.6 * lobes);
@@ -341,28 +485,43 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let groove = crack_on * (1.0 - smoothstep(0.0, crack_w * 3.0 + 0.01, border));
 
     // Mid-scale fracture facets (5-20 cm), gone once they shrink under a few pixels.
-    let facet = facet_tilt(p * 6.0 + warp * 0.5) * (0.8 + 0.6 * rough) * (1.0 - smoothstep(0.1, 0.3, fw * 6.0));
+    var facet = vec3<f32>(0.0);
+    if fw * 6.0 < 0.3 {
+        facet = facet_tilt(p * 6.0 + warp * 0.5) * (0.8 + 0.6 * rough) * (1.0 - smoothstep(0.1, 0.3, fw * 6.0));
+    }
 
     // Height field normal (surface gradient bump), plus facet tilts, crack walls and the
     // lichen crust.
+    // The noise is evaluated once with its gradient and stepped to three taps along the
+    // axes; only the shaping (strata steps, creases, pits) is redone per tap.
     let e = clamp(fw * 0.7, 0.004, 0.05);
-    let g = height_grad(p, e, fw, strata, rough);
+    let nz = rock_noise(p, fw, rough);
+    let h = height_at(vec3<f32>(0.0), nz, fw, strata, rough);
+    let g = vec3<f32>(
+        height_at(vec3<f32>(e, 0.0, 0.0), nz, fw, strata, rough),
+        height_at(vec3<f32>(0.0, e, 0.0), nz, fw, strata, rough),
+        height_at(vec3<f32>(0.0, 0.0, e), nz, fw, strata, rough),
+    ) / e - h / e;
     let colony = fbm3(p * 1.1 + 70.0) + 0.5 * n_geo.y - 0.1 + lichen_amt * 0.7 - 0.72;
     let grow = smoothstep(0.0, 0.2, colony);
-    let big = lichen_layer(rosettes(p * 4.0 + warp * 0.6), grow, fw * 4.0 + 1e-4, 0.0);
-    let small = lichen_layer(rosettes(p * 11.0 + 7.0), grow * 1.3, fw * 11.0 + 1e-4, 50.0);
     let lich_on = step(0.001, lichen_amt);
+    // Rosettes only where a colony grows (elsewhere they have no radius).
+    var big = Lichen(0.0, 0.0, 0.0, vec3<f32>(0.0));
+    var small = big;
+    if grow > 0.0 && lich_on > 0.0 {
+        big = lichen_layer(rosettes(p * 4.0 + warp * 0.6, rosette_reach(grow, fw * 4.0 + 1e-4)), grow, fw * 4.0 + 1e-4, 0.0);
+        small = lichen_layer(rosettes(p * 11.0 + 7.0, rosette_reach(grow * 1.3, fw * 11.0 + 1e-4)), grow * 1.3, fw * 11.0 + 1e-4, 50.0);
+    }
     let lich_g = (big.slope * 4.0 + small.slope * 11.0) * lich_on;
     let gt = g + crack_g + lich_g;
     let n_tilted = normalize(n_geo + tilt + facet - dot(tilt + facet, n_geo) * n_geo);
     let n = normalize(n_tilted - (gt - dot(gt, n_tilted) * n_tilted));
-    let h = height(p, fw, strata, rough);
 
     // Specular anti-aliasing: bumpy normals within a pixel widen the lobe.
     let kappa = length(fwidth(n));
 
     // Colour. Strata pick a tone per layer: buff sandstone, grey limestone, dark shale.
-    let s = strata_coord(p);
+    let s = nz.s.x;
     let lseed = hash3(vec3<f32>(floor(s), 7.0, 2.0));
     // One hue family, about 15 % value and a little warmth per bed; rare thin shale beds.
     let buff = vec3<f32>(0.30, 0.245, 0.185);
@@ -383,10 +542,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     albedo = mix(albedo, albedo * vec3<f32>(1.15, 0.95, 0.78), smoothstep(0.5, 0.7, fbm3(p * 0.6 + 21.0)) * 0.7);
     // Mineral flecks: pale quartz and dark mica, only where a grain is bigger than a pixel.
     let grain_fade = 1.0 - smoothstep(0.25, 0.5, fw * 55.0);
-    let fl = noise3(p * 55.0);
-    let fl2 = noise3(ROT * p * 40.0 + 13.0);
-    albedo = mix(albedo, vec3<f32>(0.48, 0.46, 0.43), smoothstep(0.8, 0.88, fl) * grain_fade * 0.35);
-    albedo = mix(albedo, vec3<f32>(0.08, 0.075, 0.07), smoothstep(0.83, 0.9, fl2) * grain_fade * 0.25);
+    if grain_fade > 0.0 {
+        let fl = noise3(p * 55.0);
+        let fl2 = noise3(ROT * p * 40.0 + 13.0);
+        albedo = mix(albedo, vec3<f32>(0.48, 0.46, 0.43), smoothstep(0.8, 0.88, fl) * grain_fade * 0.35);
+        albedo = mix(albedo, vec3<f32>(0.08, 0.075, 0.07), smoothstep(0.83, 0.9, fl2) * grain_fade * 0.25);
+    }
     // Fine laminations inside each layer.
     albedo *= 1.0 - 0.08 * strata * sin(s * 31.4) * (1.0 - smoothstep(0.03, 0.08, s_fw));
     // Mid-scale mottling.
@@ -401,18 +562,28 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Exposure: tops bleached, undersides damp and dark.
     let up = n_geo.y;
     albedo *= 1.0 + 0.1 * smoothstep(0.3, 1.0, up);
-    let damp = smoothstep(0.0, -0.8, up) * (0.6 + 0.4 * fbm3(p * 1.5));
-    albedo *= 1.0 - 0.35 * damp;
+    if up < 0.0 {
+        let damp = smoothstep(0.0, -0.8, up) * (0.6 + 0.4 * fbm3(p * 1.5));
+        albedo *= 1.0 - 0.35 * damp;
+    }
 
     // Rain stains: dark streaks running down from the facet edges, stretched by gravity.
-    let streak = smoothstep(0.55, 0.8, fbm3(vec3<f32>(p.x * 5.0, p.y * 0.4, p.z * 5.0)));
-    albedo *= 1.0 - 0.25 * streak * (1.0 - smoothstep(0.0, 0.8, abs(up)));
+    if abs(up) < 0.8 {
+        let streak = smoothstep(0.55, 0.8, fbm3(vec3<f32>(p.x * 5.0, p.y * 0.4, p.z * 5.0)));
+        albedo *= 1.0 - 0.25 * streak * (1.0 - smoothstep(0.0, 0.8, abs(up)));
+    }
 
-    // Moss: in hollows, cracks and on the tops, soft and fuzzy.
+    // Moss: in hollows, cracks and on the tops, soft and fuzzy. The tuft adds at most 0.075,
+    // so it is skipped where moss cannot reach.
     let moss_n = fbm3(p * 2.2 + 5.0);
-    let moss_tuft = fbm_aa(p * 40.0, fw * 40.0, 2);
-    let moss = smoothstep(0.7, 0.8, moss_n + 0.35 * cav + 0.05 * groove + 0.1 * up + 0.12 * lichen_amt + moss_tuft * 0.2) * smoothstep(0.0, 0.3, lichen_amt);
-    let moss_col = vec3<f32>(0.06, 0.085, 0.03) * (1.0 + 1.6 * moss_tuft) * (0.85 + 0.3 * moss_n);
+    let moss_base = moss_n + 0.35 * cav + 0.05 * groove + 0.1 * up + 0.12 * lichen_amt;
+    var moss = 0.0;
+    var moss_col = vec3<f32>(0.0);
+    if moss_base + 0.075 > 0.7 && lichen_amt > 0.0 {
+        let moss_tuft = fbm_aa(p * 40.0, fw * 40.0, 2);
+        moss = smoothstep(0.7, 0.8, moss_base + moss_tuft * 0.2) * smoothstep(0.0, 0.3, lichen_amt);
+        moss_col = vec3<f32>(0.06, 0.085, 0.03) * (1.0 + 1.6 * moss_tuft) * (0.85 + 0.3 * moss_n);
+    }
 
     // Lichen: rosettes of crust (grey-green and orange) in colonies that favour up-facing
     // stone and thin out on steep faces; each has a pale growing rim and an older, darker
@@ -424,7 +595,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // The older centre greys and darkens; the growing rim stays bright.
     lich_col = mix(lich_col * vec3<f32>(0.7, 0.72, 0.68), lich_col, 0.5 + 0.5 * ring);
     // Crust texture: tiny lobes, faded with the footprint.
-    lich_col *= 0.85 + 0.35 * fbm_aa(p * 70.0, fw * 70.0, 2);
+    if lich > 0.0 {
+        lich_col *= 0.85 + 0.35 * fbm_aa(p * 70.0, fw * 70.0, 2);
+    }
     // A thin crust: the older centre lets some of the stone show through.
     albedo = mix(albedo, lich_col, lich * (0.65 + 0.35 * ring));
     albedo = mix(albedo, moss_col, moss);
