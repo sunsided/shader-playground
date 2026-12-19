@@ -3,7 +3,8 @@
 //! compile panics); on the web `?tour` cycles them so device errors land in the console.
 //! `--only id,id` (native) limits the tour to those shaders; `--shape pane` (or sphere,
 //! cube, torus) puts every surface on that shape instead of taking turns; `--distance 2`
-//! moves the camera closer for detail shots.
+//! moves the camera closer for detail shots; `--bare` leaves out the painter demo scene
+//! (text, shapes, dots) so backgrounds and filters show on their own.
 
 use std::path::PathBuf;
 
@@ -33,6 +34,8 @@ pub struct Tour {
     shape: Option<Shape>,
     /// Camera distance to start from; `None` keeps the default.
     pub distance: Option<f32>,
+    /// Leave the painter demo scene out of the shots (`--bare`).
+    pub bare: bool,
     /// Seconds spent in the current shader's frames after [`WARMUP_FRAMES`].
     busy: f32,
 }
@@ -68,6 +71,7 @@ impl Tour {
             .skip_while(|a| a != "--distance")
             .nth(1)
             .and_then(|d| d.parse().ok());
+        tour.bare = std::env::args().any(|a| a == "--bare");
         Some(tour)
     }
 
@@ -94,6 +98,7 @@ impl Tour {
             only,
             shape: None,
             distance: None,
+            bare: false,
             busy: 0.0,
         }
     }

@@ -6,6 +6,8 @@ A browsable, tweakable gallery of WGSL shaders built on
 [game-toolkit](https://game-toolkit.dev/). Every shader is a plain
 `ShaderEffect` body, so what you see here drops into a game unchanged.
 
+![The gallery: shader list, black hole background, chain and live WGSL editor](docs/images/gallery.jpg)
+
 - **16 backgrounds:** synthwave, nebula, aurora, ray-marched metaballs,
   hyperspace, neon Voronoi cells, fire, hex tunnel, caustics, digital rain,
   plasma, a black hole with gravitational lensing, volumetric clouds, a
@@ -38,6 +40,14 @@ A browsable, tweakable gallery of WGSL shaders built on
 - Live WGSL editor (`Ctrl+Enter`). Edits compile inside a wgpu error scope, so
   a typo shows an error instead of crashing.
 
+## Screenshots
+
+| | | | |
+|---|---|---|---|
+| ![Black hole](docs/images/blackhole.jpg)<br>Black hole | ![Mandelbulb](docs/images/mandelbulb.jpg)<br>Mandelbulb | ![Ocean](docs/images/ocean.jpg)<br>Ocean | ![Aurora](docs/images/aurora.jpg)<br>Aurora |
+| ![Synthwave](docs/images/synthwave.jpg)<br>Synthwave | ![Nebula](docs/images/nebula.jpg)<br>Nebula | ![Volumetric clouds](docs/images/clouds.jpg)<br>Volumetric clouds | ![Galaxy in glass](docs/images/galaxy.jpg)<br>Galaxy in glass |
+| ![Lava rock](docs/images/lava.jpg)<br>Lava rock | ![Planet](docs/images/planet.jpg)<br>Planet | ![Tilt-shift over the 3D diorama](docs/images/diorama.jpg)<br>Tilt-shift over the 3D diorama | ![Rainy window](docs/images/rain.jpg)<br>Rainy window |
+
 ## Run
 
 ```sh
@@ -45,6 +55,7 @@ cargo run --release                       # desktop
 cargo run --release -- --shots shots      # screenshot every shader to shots/ and exit
 cargo run --release -- --shots shots --only brick,rock --shape cube --distance 2
                                           # only some shaders, on one shape, up close
+                                          # (--bare leaves out the demo scene overlay)
 trunk serve --release                     # browser, http://localhost:8080
 ```
 

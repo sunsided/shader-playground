@@ -121,6 +121,9 @@ impl Game for App {
                 };
                 diorama::draw(&mut painter, self.showcase.cube(), chain, material);
             }
+            (None, None) if self.tour.as_ref().is_some_and(|t| t.bare) => {
+                painter.clear([0.0; 4]);
+            }
             (None, None) => scene::draw(&mut painter, view),
         }
 
