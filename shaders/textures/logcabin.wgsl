@@ -3,10 +3,12 @@
 // taper and slight bow, so courses never run perfectly parallel. Light mortar chinking
 // fills the gaps between logs (or, without it, a deep dark joint). The logs are sun-
 // bleached silver grey on their upper, exposed halves and stay brown underneath; the soft
-// earlywood has eroded so latewood stands out as raised fibrous ridges, long drying checks
-// split the logs along the grain, knots show as dark discs and dark rough bark clings in
-// patches near the joints. Height drives the normal, cavity and joint shadowing; the
-// surface is matte with a faint sky sheen. Fine detail fades with distance.
+// earlywood has eroded so latewood stands out as raised ridges over stringy fibre relief,
+// and the silvering runs in streaks along the grain. Long drying checks split the logs
+// along the grain, knots show as dark resinous discs and dark rough bark clings in patches
+// near the joints. Height drives the normal (slope soft-clamped at the logs' limbs),
+// cavity and joint shadowing, which never goes fully black; the surface is matte with a
+// faint sky sheen. Fine detail fades with distance.
 // params: x = logs (courses on the wall), y = weathering, z = chinking, w = tone.
 
 // Integer PCG hash on the float's bits, and value noise and fbm on it.
@@ -123,8 +125,11 @@ struct Wall {
     bark: f32,
     knot: f32,
     check: f32,
-    /// Raised latewood ridges.
+    /// Raised latewood ridges, and fine fibre relief.
     ridge: f32,
+    fibre: f32,
+    /// The concave fillet where chinking meets a log, 0..1.
+    crease: f32,
 };
 
 fn wall(p: vec2<f32>, chinking: f32, weathering: f32, fade: f32, fp: f32) -> Wall {
@@ -138,9 +143,12 @@ fn wall(p: vec2<f32>, chinking: f32, weathering: f32, fade: f32, fp: f32) -> Wal
         let k = k0 + f32(j);
         let hk = hash3(vec3<f32>(k, 3.0, 9.0));
         let bow = (noise3(vec3<f32>(p.x * 0.12, k * 7.1, 2.0)) - 0.5) * 0.16;
-        let r = (0.41 + 0.06 * hk.x) * (1.0 + 0.08 * (noise3(vec3<f32>(p.x * 0.25, k * 3.3, 5.0)) - 0.5));
+        // Radius per log, a taper from butt to top end, and a gentle bulge.
+        let taper = 1.0 + (hk.z - 0.5) * 0.016 * p.x;
+        let r = clamp((0.38 + 0.1 * hk.x) * taper * (1.0 + 0.1 * (noise3(vec3<f32>(p.x * 0.25, k * 3.3, 5.0)) - 0.5)), 0.3, 0.5);
         let dy = (p.y - (k + 0.5 + bow)) / r;
-        let h = r * sqrt(max(1.0 - dy * dy, 0.0)) - 0.06 * step(1.0, abs(dy));
+        // Continuous into the gap, so no crease or step for the normal to blow up on.
+        let h = r * sqrt(max(1.0 - dy * dy, 0.0)) - 0.06 * smoothstep(1.0, 1.1, abs(dy));
         if h > best {
             best = h;
             across = clamp(dy, -1.0, 1.0);
@@ -151,10 +159,15 @@ fn wall(p: vec2<f32>, chinking: f32, weathering: f32, fade: f32, fp: f32) -> Wal
     // Arc length around the log, for detail that wraps it.
     let a = asin(across) * rad;
     let s = vec3<f32>(p.x, a, id * 61.0);
+    // Near the limb the arc squeezes on screen (da/dy = 1/sqrt(1 - across^2)): fade the
+    // fine detail there too, or it aliases into dotted lines.
+    let fade_a = fade * (1.0 - smoothstep(0.006, 0.02, fp * inverseSqrt(max(1.0 - across * across, 1e-4))));
 
     // Raised latewood: thin ridges running along the log.
     let rn = noise3(s * vec3<f32>(0.9, 26.0, 1.0) + vec3<f32>(0.0, noise3(s * vec3<f32>(0.3, 3.0, 1.0)) * 2.0, 0.0));
-    let ridge = pow(1.0 - abs(rn * 2.0 - 1.0), 5.0) * fade;
+    let ridge = pow(1.0 - abs(rn * 2.0 - 1.0), 5.0) * fade_a;
+    // Fibres: fine stringy relief along the log, two octaves stretched about 50:1.
+    let fib = noise3(s * vec3<f32>(1.6, 70.0, 1.0)) * 0.65 + noise3(s * vec3<f32>(3.1, 160.0, 1.7)) * 0.35;
     // Drying checks along the grain, mostly over the top and middle of the log.
     let along_top = 1.0 - smoothstep(0.3, 0.8, abs(across + 0.15));
     let check = checks(vec2<f32>(p.x + id * 31.0, a), vec2<f32>(5.0, 0.3), 0.016, fp, 0.35, floor(p.y) + id) * along_top;
@@ -171,13 +184,21 @@ fn wall(p: vec2<f32>, chinking: f32, weathering: f32, fade: f32, fp: f32) -> Wal
 
     let kring = (1.0 - smoothstep(1.0, 2.2, kd)) * step(0.6, kh.z);
     var h = best + ridge * 0.016 * (0.3 + weathering) - check * 0.03 + knot * 0.006 + kring * 0.006;
+    h += (fib - 0.5) * 0.006 * (0.4 + weathering) * fade_a;
     h += bark * (0.012 + 0.008 * furrow * fade);
 
     // Chinking: a trowelled fill standing between the logs, slightly dished.
-    let level = rad * mix(-0.1, 0.75, chinking) - 0.01 + (noise3(vec3<f32>(p * 6.0, 1.0)) - 0.5) * 0.02 * fade;
+    // A fixed nominal radius: the nearest log's own would jump midway across the joint.
+    let level = 0.43 * mix(-0.1, 0.75, chinking) - 0.01 + (noise3(vec3<f32>(p * 6.0, 1.0)) - 0.5) * 0.02 * fade;
     let chink = smoothstep(-0.006, 0.006, level - h) * step(0.01, chinking);
-    h = max(h, level * step(0.01, chinking));
-    return Wall(h, across, id, chink, bark * (1.0 - chink), knot * (1.0 - chink), check * (1.0 - chink), ridge);
+    // Smooth maximum: the fill meets the log in a rounded fillet, not a crease (a crease
+    // turns into a bright dashed line under the finite-difference normal).
+    let lv = select(-1.0, level, chinking >= 0.01);
+    let kf = 0.02;
+    let hm = clamp(0.5 + 0.5 * (lv - h) / kf, 0.0, 1.0);
+    h = mix(h, lv, hm) + kf * hm * (1.0 - hm);
+    let crease = 4.0 * hm * (1.0 - hm);
+    return Wall(h, across, id, chink, bark * (1.0 - chink), knot * (1.0 - chink), check * (1.0 - chink), ridge, mix(0.5, fib, fade_a), crease);
 }
 
 @fragment
@@ -194,7 +215,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let e = clamp(fp * 0.75, 0.002, 0.03);
     let hx = wall(p + vec2<f32>(e, 0.0), chinking, weathering, fade, fp).h;
     let hy = wall(p + vec2<f32>(0.0, e), chinking, weathering, fade, fp).h;
-    let slope = vec2<f32>(hx - w.h, hy - w.h) / e;
+    // Soft-clamped: a log's limb is near vertical, and an unbounded slope tips the normal
+    // past the horizon, where it catches the sun in bright dashes.
+    let slope0 = vec2<f32>(hx - w.h, hy - w.h) / e;
+    let slope = slope0 / sqrt(1.0 + dot(slope0, slope0) / 9.0);
     let n_geo = facing(in.normal, in.world);
     let n = bump_normal(n_geo, in.world, in.uv, slope);
 
@@ -204,31 +228,33 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     wood *= (0.85 + 0.3 * lh.x) * vec3<f32>(1.0 + 0.08 * (lh.y - 0.5), 1.0, 1.0 - 0.1 * (lh.y - 0.5));
     let grey = mix(vec3<f32>(0.34, 0.33, 0.31), vec3<f32>(0.17, 0.165, 0.155), lh.z * 0.6 + 0.2 * tone);
     let exposed = smoothstep(0.75, -0.55, w.across);
-    let patchy = fbm3(vec3<f32>(p * vec2<f32>(0.4, 1.5), w.id * 5.0));
+    // Bleaching follows the grain: long streaks, not blotches.
+    let arc = asin(w.across);
+    let patchy = fbm3(vec3<f32>(p.x * 0.5, arc * 6.0, w.id * 5.0)) * 0.7 + w.fibre * 0.5 - 0.1;
     let bleach = clamp(weathering * 1.6 * (0.35 + 0.65 * exposed) * (0.6 + 0.8 * patchy) - 0.15, 0.0, 1.0);
     var albedo = mix(wood, grey, bleach);
     // Ridges: pale silvery fibres on weathered wood, dark latewood on fresh.
     albedo *= mix(0.72, 1.0, w.ridge * (0.4 + 0.6 * bleach)) * (1.0 + mix(-0.2, 0.15, bleach) * w.ridge);
     // Fine fibre streaks and dark mould speckle low on each log.
-    let fibre = noise3(vec3<f32>(p.x * 3.0, p.y * 90.0, w.id * 3.0));
-    albedo *= 1.0 + 0.2 * (fibre - 0.5) * fade;
+    albedo *= 1.0 + mix(0.3, 0.45, bleach) * (w.fibre - 0.5) * fade;
     let mould = smoothstep(0.3, 1.0, w.across) * weathering * smoothstep(0.4, 0.7, noise3(vec3<f32>(p.x * 4.0, p.y * 12.0, 3.0)));
-    albedo = mix(albedo, vec3<f32>(0.05, 0.05, 0.04), mould * 0.6);
-    // Knots: dark resinous discs.
-    albedo = mix(albedo, vec3<f32>(0.08, 0.045, 0.025), w.knot * 0.85);
+    albedo = mix(albedo, vec3<f32>(0.05, 0.05, 0.04), mould * 0.45);
+    // Knots: dark resinous discs, still wood-coloured.
+    albedo = mix(albedo, wood * vec3<f32>(0.42, 0.34, 0.28), w.knot * 0.85);
     // Bark: dark grey-brown with paler ridges.
     let bark_col = mix(vec3<f32>(0.07, 0.05, 0.035), vec3<f32>(0.16, 0.12, 0.09), noise3(vec3<f32>(p.x * 2.0, p.y * 25.0, 8.0)));
     albedo = mix(albedo, bark_col, w.bark);
-    // Checks: dark inside.
-    albedo = mix(albedo, vec3<f32>(0.05, 0.04, 0.03), smoothstep(0.2, 0.8, w.check));
+    // Checks: the inner walls are fresher brown wood, darkened by occlusion below.
+    albedo = mix(albedo, wood * 0.7, smoothstep(0.2, 0.8, w.check));
     // Chinking: pale lime mortar, dirtier near the logs and streaked by rain.
     let cn = noise3(vec3<f32>(p * vec2<f32>(3.0, 9.0), 6.0));
     let chink_col = vec3<f32>(0.46, 0.41, 0.34) * (0.8 + 0.3 * cn) * (0.85 + 0.15 * smoothstep(0.0, 0.2, w.h - 0.0));
     albedo = mix(albedo, chink_col, w.chink);
 
     // Joint shadow: deep between the logs, open on their crowns.
-    let sky_vis = mix(0.6, 1.0, smoothstep(0.95, -0.3, w.across) * (1.0 - w.chink) + w.chink * 0.7);
-    let ao = sky_vis * mix(0.2, 1.0, smoothstep(-0.04, 0.3, w.h)) * (1.0 - 0.6 * smoothstep(0.0, 0.8, w.check));
+    // Kept above ~0.35 so light still reaches into the joint.
+    let sky_vis = mix(0.7, 1.0, smoothstep(0.95, -0.3, w.across) * (1.0 - w.chink) + w.chink * 0.7);
+    let ao = max(sky_vis * mix(0.45, 1.0, smoothstep(-0.04, 0.3, w.h)) * (1.0 - 0.45 * smoothstep(0.0, 0.8, w.check)) * (1.0 - 0.35 * w.crease), 0.35);
     let view = normalize(scene.eye_time.xyz - in.world);
     let l = scene.dir_direction.xyz;
     let sun = scene.dir_color.rgb * scene_dir_lit(in.world, n_geo);

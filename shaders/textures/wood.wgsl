@@ -2,11 +2,14 @@
 // log: the pith runs along the plank but off to one side and below the face, so the growth
 // rings cut the surface as long arches and flames ("cathedrals"). Rings are uneven year to
 // year; each fades from pale earlywood into a dark latewood band that ends sharply, and
-// the latewood stands a touch proud. Knots bend the rings and carry their own; open pores
-// dash the earlywood and fine fibres streak along the grain. Every plank has its own tint,
-// age and slight cupping; edges are micro-bevelled, butt ends show darker end grain and
-// the seams hold dirt. Light runs along the fibres as an anisotropic sheen that shifts with
-// the figure. The coat is a second, glossier layer reflecting a soft room; a traffic path
+// the latewood stands a touch proud. The grain parts and flows around knots, which are
+// reddish brown with faint rings of their own and a sunken drying check; open pores dash
+// the earlywood and fine fibres streak along the grain. Every plank has its own tint,
+// ring spacing, age and slight cupping; a few are odd ones out (darker aged stock, a pale
+// sapwood edge). Edges are micro-bevelled, butt ends show darker end grain and the seams
+// hold dirt. Light runs along the fibres as an anisotropic sheen that shifts with
+// the figure. The coat is a second, glossier layer reflecting a soft room, its gloss
+// broken up by smudges and uneven buffing; a traffic path
 // dulls and greys it, and fine scratches (mostly along the walk direction) catch the light.
 // Fine detail fades with distance so it never shimmers.
 // params: x = planks across, y = ring density, z = tone (light oak to walnut), w = coat.
@@ -115,22 +118,36 @@ fn checks(a: vec2<f32>, cell: vec2<f32>, width: f32, fp: f32, odds: f32, salt: f
 const PLANK_LENGTH: f32 = 5.0;
 
 // What the board shows at (x across, y along), in plank widths: latewood amount, knot
-// cover, distance to the knot, ring phase.
-fn board(p: vec2<f32>, seed: vec3<f32>, density: f32) -> vec4<f32> {
+// cover, distance to the knot, ring phase, and a drying check in the knot.
+struct Board {
+    late: f32,
+    knot: f32,
+    dk: f32,
+    rings: f32,
+    crack: f32,
+};
+
+fn board(p0: vec2<f32>, seed: vec3<f32>, density: f32) -> Board {
+    // A knot (in about half the planks), slightly elongated along the grain. The grain
+    // parts around it: points near it sample the fibre line through its centre, so the
+    // rings flow around the knot instead of forming a bullseye.
+    let has_knot = step(0.5, fract(seed.z * 7.3));
+    let knot = vec2<f32>(0.2 + 0.6 * fract(seed.x * 13.1), PLANK_LENGTH * (0.15 + 0.7 * fract(seed.y * 9.7)));
+    let kd = (p0 - knot) * vec2<f32>(1.0, 0.55);
+    let dk = length(kd);
+    let knot_size = 0.05 + 0.06 * fract(seed.z * 3.7);
+    let pull = has_knot * exp(-dk * dk / (knot_size * knot_size * 9.0));
+    let p = vec2<f32>(p0.x - (p0.x - knot.x) * pull * 0.85, p0.y);
+
     // The pith: off to one side and below the face, drifting in depth along the plank.
     let pith_x = (seed.x - 0.5) * 3.0 + 0.5;
     let depth = 0.4 + seed.y * 1.6 + (p.y - PLANK_LENGTH * 0.5) * (seed.z - 0.5) * 0.35;
     var r = length(vec2<f32>(p.x - pith_x, depth));
     r += (noise3(vec3<f32>(p.x * 1.2, p.y * 0.25, seed.x * 50.0)) - 0.5) * 0.25;
     r += (noise3(vec3<f32>(p.x * 6.0, p.y * 1.5, seed.y * 50.0)) - 0.5) * 0.03;
-
-    // A knot (in about half the planks): rings swell around it.
-    let has_knot = step(0.5, fract(seed.z * 7.3));
-    let knot = vec2<f32>(0.2 + 0.6 * fract(seed.x * 13.1), PLANK_LENGTH * (0.15 + 0.7 * fract(seed.y * 9.7)));
-    let dk = length((p - knot) * vec2<f32>(1.0, 0.55));
-    r += has_knot * 0.3 * exp(-dk * dk * 9.0);
-    let knot_size = 0.05 + 0.06 * fract(seed.z * 3.7);
-    let knot_cover = has_knot * (1.0 - smoothstep(knot_size * 0.8, knot_size, dk));
+    // Rings bunch up just around the knot.
+    r += has_knot * 0.06 * exp(-dk * dk / (knot_size * knot_size * 4.0));
+    let knot_cover = has_knot * (1.0 - smoothstep(knot_size * 0.75, knot_size, dk));
 
     // Good and poor growth years: ring spacing wanders, and so does how dark each gets.
     var rings = r * density;
@@ -140,17 +157,25 @@ fn board(p: vec2<f32>, seed: vec3<f32>, density: f32) -> vec4<f32> {
     // Earlywood darkens slowly into the latewood band, which ends sharply.
     let ramp = smoothstep(0.5, 0.93, phase);
     let latewood = ramp * ramp * (1.0 - smoothstep(0.95, 1.0, phase)) * (0.55 + 0.6 * year);
-    return vec4<f32>(latewood, knot_cover, select(1e3, dk, has_knot > 0.5), rings);
+
+    // A drying check across the knot: a short split from its heart, tapering out.
+    let ang = fract(seed.y * 5.3) * 6.2831853;
+    let dir = vec2<f32>(cos(ang), sin(ang));
+    let along = dot(kd, dir) / knot_size;
+    let across = abs(dot(kd, vec2<f32>(-dir.y, dir.x))) / knot_size;
+    let crack = has_knot * (1.0 - smoothstep(0.03, 0.07, across + abs(along) * 0.05)) * (1.0 - smoothstep(0.6, 1.1, abs(along)));
+    return Board(latewood, knot_cover, select(1e3, dk / knot_size, has_knot > 0.5), rings, crack);
 }
 
-// Surface height in plank widths: proud latewood, a cupped board, rounded bevels.
+// Surface height in plank widths: proud latewood, a cupped board, rounded bevels, a
+// knot standing a touch proud with its check sunk in.
 fn plank_height(p: vec2<f32>, seed: vec3<f32>, density: f32, ring_fade: f32) -> f32 {
-    let late = board(p, seed, density).x;
+    let w = board(p, seed, density);
     let cup = (p.x * 2.0 - 1.0) * (p.x * 2.0 - 1.0) * 0.004 * seed.z;
     let bevel = 0.025;
     let edge = min(min(p.x, 1.0 - p.x), min(p.y, PLANK_LENGTH - p.y));
     let b = 1.0 - smoothstep(0.0, bevel, edge);
-    return late * 0.0025 * ring_fade + cup - b * b * bevel * 0.5;
+    return w.late * 0.0025 * ring_fade + cup - b * b * bevel * 0.5 + w.knot * 0.0015 - w.crack * 0.003;
 }
 
 // A soft room seen in the coat: dark floor, pale walls, a bright window that blurs and
@@ -201,23 +226,32 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Pixel footprint in plank widths and in uv, for fading fine detail.
     let footprint = max(length(dpdx(p)), length(dpdy(p)));
     let fp_uv = max(length(dpdx(in.uv)), length(dpdy(in.uv)));
-    let density = in.params.y;
+    // Each plank comes from its own log: its own ring spacing.
+    let seed3 = hash3(vec3<f32>(plank, 29.0));
+    let density = in.params.y * (0.65 + 0.7 * seed3.x);
     let w = board(p, seed, density);
     // Fade by how many rings one pixel actually spans: where the pith lies deep the rings
     // spread wide across the face (the arches), so only the tight ones fade.
-    let ring_fade = 1.0 - smoothstep(0.3, 0.7, fwidth(w.w));
-    let latewood = mix(0.28, w.x, ring_fade);
+    let ring_fade = 1.0 - smoothstep(0.3, 0.7, fwidth(w.rings));
+    let latewood = mix(0.28, w.late, ring_fade);
 
     // Per plank: tone, value, a warmer or greyer cast, and a few odd ones out.
     let light_wood = vec3<f32>(0.56, 0.37, 0.19);
     let dark_wood = vec3<f32>(0.17, 0.085, 0.04);
-    let tone = clamp(in.params.z + (seed.z - 0.5) * 0.25, 0.0, 1.0);
+    let tone = clamp(in.params.z + (seed.z - 0.5) * 0.4, 0.0, 1.0);
     var early = mix(light_wood, dark_wood, tone);
-    early *= 0.85 + 0.3 * seed2.x;
-    early *= vec3<f32>(1.0 + 0.1 * (seed2.y - 0.5), 1.0, 1.0 - 0.18 * (seed2.y - 0.5));
-    early *= select(1.0, 0.75 + 0.5 * seed2.z, seed2.x > 0.9);
+    early *= 0.78 + 0.44 * seed2.x;
+    early *= vec3<f32>(1.0 + 0.16 * (seed2.y - 0.5), 1.0, 1.0 - 0.28 * (seed2.y - 0.5));
+    // Odd ones out: a dark, greyed board (old stock, a repair) and pale sapwood boards.
+    let odd_dark = step(seed3.y, 0.07);
+    let aged = vec3<f32>(dot(early, vec3<f32>(0.3, 0.5, 0.2))) * vec3<f32>(0.8, 0.66, 0.52);
+    early = mix(early, mix(early, aged, 0.6) * 0.72, odd_dark);
     let late = early * vec3<f32>(0.6, 0.5, 0.44);
     var albedo = mix(early, late, latewood);
+    // Sapwood: a paler, less figured strip along one edge of some boards.
+    let sap_side = select(p.x, 1.0 - p.x, seed3.z > 0.5);
+    let sap = step(0.86, seed3.y) * (1.0 - smoothstep(0.18, 0.32 + 0.1 * noise3(vec3<f32>(p.y * 1.5, seed3.z * 9.0, 2.0)), sap_side));
+    albedo = mix(albedo, mix(early, late, latewood * 0.4) * vec3<f32>(1.25, 1.2, 1.1), sap * 0.8);
 
     // Mineral streaks and soft colour drift within the plank (macro).
     let drift = fbm3(vec3<f32>(p.x * 1.5, p.y * 0.3, seed.x * 20.0));
@@ -230,15 +264,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     albedo *= 1.0 + 0.08 * (fibre - 0.5) * fibre_fade;
     // Open pores: short dark dashes along the grain, mostly in the early part of a ring.
     let pores = smoothstep(0.7, 0.84, noise3(vec3<f32>(p.x * 140.0, p.y * 3.0, seed.x * 90.0)));
-    let early_band = 1.0 - smoothstep(0.1, 0.45, fract(w.w));
+    let early_band = 1.0 - smoothstep(0.1, 0.45, fract(w.rings));
     albedo *= 1.0 - 0.4 * pores * mix(0.3, 1.0, early_band * ring_fade) * pore_fade;
     // Rays: faint light flecks across the grain.
     let fleck = smoothstep(0.8, 0.9, noise3(vec3<f32>(p.x * 8.0, p.y * 90.0, seed.y * 90.0))) * pore_fade;
     albedo *= 1.0 + 0.07 * fleck;
-    // Knots: dark, with tight rings of their own, and a darker halo.
-    let knot_rings = 0.6 + 0.4 * sin(w.z * 180.0) * pore_fade;
-    albedo = mix(albedo, dark_wood * 0.55 * knot_rings, w.y);
-    albedo *= 1.0 - 0.3 * exp(-w.z * w.z * 60.0);
+    // Knots: reddish dark brown (still lit, never black), faint tight rings of their own,
+    // a slightly darker skin where the branch met the trunk, and a sunken check.
+    let knot_rings = 0.88 + 0.12 * sin(w.dk * 22.0) * pore_fade;
+    let knot_col = early * vec3<f32>(0.5, 0.38, 0.3) * knot_rings;
+    albedo = mix(albedo, knot_col, w.knot);
+    albedo *= 1.0 - 0.18 * smoothstep(0.6, 1.0, w.dk) * (1.0 - smoothstep(1.0, 1.6, w.dk));
+    albedo *= 1.0 - 0.55 * w.crack;
 
     // Bevels, seams and the end grain of butt joints, in plank widths.
     let bevel = 0.025;
@@ -250,8 +287,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Dirt packs into the seams and creeps a little onto the boards.
     let dirt_noise = noise3(vec3<f32>(in.uv * 60.0, 4.0));
     let near_seam = 1.0 - smoothstep(0.0, 0.025 + 0.025 * dirt_noise, min(edge_x, edge_y));
-    albedo = mix(albedo, vec3<f32>(0.08, 0.065, 0.05), near_seam * 0.45);
-    albedo *= 0.18 + 0.82 * seam;
+    albedo = mix(albedo, vec3<f32>(0.08, 0.065, 0.05), near_seam * 0.3);
+    // The open seam: dark but not black (light still reaches the board's side).
+    albedo *= 0.5 + 0.5 * seam;
 
     // Traffic: a worn path across the floor (macro) dulls and greys the coat.
     let traffic = smoothstep(0.42, 0.72, fbm3(vec3<f32>(in.uv * vec2<f32>(1.4, 0.7), 11.0)));
@@ -294,12 +332,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let t_fibre = normalize(fibre_dir * cos(wobble) + side * sin(wobble) + n * (latewood - 0.3) * 0.3);
     let hv = normalize(view + l);
     let th = dot(t_fibre, hv);
-    let sheen = pow(max(1.0 - th * th, 0.0), 24.0) * max(dot(n, l), 0.0);
-    col += sun * albedo * sheen * 0.9;
+    let sheen = pow(max(1.0 - th * th, 0.0), 10.0) * max(dot(n, l), 0.0);
+    col += sun * albedo * sheen * (0.7 + 0.6 * seed2.z);
 
     // Clear coat: roughened by traffic and scratches, thinner where worn.
     let coat = in.params.w * (1.0 - 0.65 * wear);
-    let coat_rough = clamp(0.07 + 0.28 * wear + 0.35 * scr + 0.05 * seed2.y, 0.05, 0.6);
+    // Smudges and uneven buffing break the coat's highlight up.
+    let smudge = smoothstep(0.35, 0.75, fbm3(vec3<f32>(in.uv * 6.0, 23.0)));
+    let coat_rough = clamp(0.06 + 0.28 * wear + 0.35 * scr + 0.08 * seed2.y + 0.14 * smudge, 0.05, 0.6);
     let nv = max(dot(n_coat, view), 0.0);
     col += room(reflect(-view, n_coat), coat_rough) * env_fresnel(nv, coat_rough) * coat;
     col += sun * ggx(n_coat, view, l, coat_rough) * coat;

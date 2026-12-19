@@ -1,16 +1,18 @@
 // Rainy window: a pane fogged with condensation, beaded with drops and cut by runners.
 // - Fog: the scene blurred (a jittered 24-tap disc plus a 6-tap wide ring for light
 //   glowing through) and lifted by scattered room light,
-//   thicker in breath-like patches and textured by a dense layer of micro droplets, each a
-//   tiny lens with a glint on top and a dark lower lip.
+//   thicker in broad breath-like clouds and textured by two layers of resolved micro
+//   droplets, each a tiny lens with a glint on top and a darker lower lip.
 // - Drops: every drop is a smooth kernel; a polynomial smooth max of the kernels bridges
 //   drops that touch into one body of water without raising bumps where they nest. The
 //   field gives a height (about a spherical cap for a lone drop) and its analytic gradient
 //   the lens normal. Drops sag (fuller at the bottom), grow slowly and evaporate, and each
 //   has a dry halo where it soaked up the fog around it.
-// - Lens: a drop shows the scene sharp, flipped and shrunk (the view is pulled from the far
-//   side of the drop); its steep rim reflects internally and goes dark, a sharp highlight
-//   and a soft sheen sit toward the light, and focused light glows in its lower half.
+// - Lens: a drop shows the scene flipped and shrunk (the view is pulled from the far side
+//   of the drop), soft and slightly dispersed (five taps along and across the bend). It
+//   gathers the light the fog scatters, so it stays clear water over dark scenes; its rim
+//   darkens a little by internal reflection, a sharp highlight, soft sheen and fresnel rim
+//   of room light sit on it, and focused light glows in its lower half.
 // - Runners: big drops in jittered columns slide down in stick-slip steps (a smooth
 //   staircase in time), dragging a teardrop tail. Their trail clears the fog and the static
 //   drops, leaves a string of shrinking beads and fogs back over the following seconds.
@@ -194,7 +196,8 @@ fn statics(fld: ptr<function, Field>, p: vec2<f32>, t: f32, cell: f32, rmin: f32
 fn micro(p: vec2<f32>, salt: f32) -> vec3<f32> {
     let id = floor(p);
     let h = vec4<f32>(hash22(id + salt), hash22(id + salt + 7.3));
-    let r = (0.18 + 0.2 * h.z) * step(0.25, h.w);
+    // Many small, few big, and a third of the cells empty: no bubble-wrap regularity.
+    let r = (0.1 + 0.34 * h.z * h.z) * step(0.33, h.w);
     let q = (p - id - 0.5 - (h.xy - 0.5) * (0.9 - 2.0 * r)) / max(r, 1e-3);
     let s2 = dot(q, q);
     return select(vec3<f32>(0.0), vec3<f32>(q, sqrt(max(1.0 - s2, 0.0))), s2 < 1.0);
@@ -234,12 +237,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let n = normalize(vec3<f32>(-grad_h, 1.0));
 
     // Fog: thicker in patches, thinned around drops (they soaked it up), cleared by trails.
-    let patches = vnoise(p * 3.0) * 0.6 + vnoise(p * 9.0 + 4.0) * 0.4;
-    let density = clamp(params.fog * (0.75 + 0.6 * patches), 0.0, 1.0) * (1.0 - wipe) * (1.0 - 0.55 * clamp(fld.halo, 0.0, 1.0));
+    // Broad breath-like clouds first, then smaller patches, so the fog has real variation.
+    let breath = smoothstep(0.25, 0.75, vnoise(p * 1.4 + 2.0) * 0.7 + vnoise(p * 3.5) * 0.3);
+    let patches = vnoise(p * 9.0 + 4.0);
+    let density = clamp(params.fog * (0.45 + 0.75 * breath + 0.2 * patches), 0.0, 1.0) * (1.0 - wipe) * (1.0 - 0.55 * clamp(fld.halo, 0.0, 1.0));
 
     // Micro droplets: two dense layers of tiny lenses (fade where they get sub-pixel).
-    let m1 = micro(p / (5.5 * px), 3.0);
-    let m2 = micro(p / (3.6 * px) + 0.5, 11.0);
+    let m1 = micro(p / (11.0 * px), 3.0);
+    // The second layer's grid is rotated, so the two lattices never line up (its normal
+    // is rotated back).
+    let rot2 = mat2x2<f32>(0.8, 0.6, -0.6, 0.8);
+    let m2r = micro(rot2 * p / (6.5 * px) + 0.5, 11.0);
+    let m2 = vec3<f32>(transpose(rot2) * m2r.xy, m2r.z);
     let m = select(m2, m1, m1.z > 0.0);
 
     let rot = hash21(in.pos.xy) * 6.28318;
@@ -265,8 +274,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let mn = normalize(vec3<f32>(m.xy * 0.8, m.z + 0.2));
     let mlit = dot(mn.xy, light.xy);
     let has = step(0.001, m.z);
-    fog_col *= 1.0 + has * (0.3 * mlit - 0.3 * smoothstep(0.5, 1.0, length(m.xy)) + 0.06);
-    fog_col += vec3<f32>(pow(max(dot(mn, light), 0.0), 40.0)) * has * 0.2 * (0.25 + lum);
+    fog_col *= 1.0 + has * (0.25 * mlit - 0.1 * smoothstep(0.6, 1.0, length(m.xy)) + 0.03);
+    fog_col += vec3<f32>(pow(max(dot(mn, light), 0.0), 60.0)) * has * 0.35 * (0.2 + lum);
 
     let clear = scene(in.uv);
     var col = mix(clear, fog_col, density);
@@ -276,18 +285,30 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Drops: lenses pulling a flipped, shrunk view from across the drop.
     if cover > 0.0 {
         let reach = r_avg * (1.6 + 1.4 * params.refraction);
-        var inside = scene(in.uv - n.xy * reach * to_uv);
+        // Taps along the bend and across it: a soft image (no hard horizon split inside
+        // the drop) with a touch of dispersion, red bent least.
+        let ruv = in.uv - n.xy * reach * to_uv;
+        let spread = n.xy * (reach * 0.3 + 2.0 * px) * to_uv;
+        let side = vec2<f32>(-n.y, n.x) * (r_avg * 0.5 + 2.0 * px) * to_uv;
+        let ta = scene(ruv + spread);
+        let tb = scene(ruv);
+        let tc = scene(ruv - spread);
+        let soft = (ta + tb + tc + scene(ruv + side) + scene(ruv - side)) / 5.0;
+        var inside = mix(soft, vec3<f32>(ta.r, tb.g, tc.b), 0.5);
         let tilt = length(n.xy);
-        // Total internal reflection at the steep rim: dark ring, bright hairline at the edge.
-        inside *= 1.0 - 0.72 * smoothstep(0.55, 0.92, tilt);
-        // Light focused into the lower half (away from the light).
+        // The drop is clear water in the fog: it also gathers the light the fog around it
+        // scatters, so it never drops below its surroundings into an opaque bead.
+        inside = inside * 1.05 + fog_col * 0.4;
+        // Total internal reflection at the steep rim: a darker ring, capped so it stays water.
+        inside *= 1.0 - 0.3 * smoothstep(0.6, 0.95, tilt);
+        // Light focused into the lower half (away from the light), even over dark scenes.
         let caustic = smoothstep(0.1, 0.8, dot(n.xy, -normalize(light.xy))) * (1.0 - smoothstep(0.6, 0.9, tilt));
-        inside += (0.08 + 0.5 * inside) * caustic * 0.5;
-        // Reflection of the room: sharp highlight, soft sheen, fresnel at the rim.
+        inside += (vec3<f32>(0.05, 0.055, 0.06) + 0.45 * soft + 0.25 * glow) * caustic * 0.6;
+        // Reflection of the room: sharp highlight, soft sheen, fresnel rim of room light.
         let hv = normalize(light + vec3<f32>(0.0, 0.0, 1.0));
         let nh = max(dot(n, hv), 0.0);
-        inside += vec3<f32>(pow(nh, 600.0) * 2.2 + pow(nh, 30.0) * 0.06);
-        inside += vec3<f32>(0.55, 0.6, 0.66) * pow(tilt, 6.0) * 0.18 * (0.3 + lum);
+        inside += vec3<f32>(pow(nh, 600.0) * 1.8 + pow(nh, 30.0) * 0.05);
+        inside += vec3<f32>(0.6, 0.64, 0.7) * pow(tilt, 4.0) * 0.22 * (0.35 + lum);
         col = mix(col, inside, cover);
     }
 

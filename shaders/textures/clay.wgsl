@@ -3,8 +3,10 @@
 // along a wandering stroke direction in two overlapping layers, with a lip where a patch
 // ends; straw fibres as short 3D stems lying in the wall, showing where it is worn; thin
 // meandering shrinkage cracks from ridged warped noise, in clusters. In places the coat
-// has spalled off with a pale broken edge, showing mud bricks laid in a 3D running bond
-// beneath. Limewash remnants in patches and rain streaks; rising damp at the foot. Colour
+// has spalled off: a sharp, crumbly step down that shades the bare wall beneath, where
+// darker, redder mud bricks lie in paler sunk joints in a 3D running bond. Limewash
+// remnants in patches at several scales, flaked and thin in places, and rain streaks;
+// rising damp at the foot. Colour
 // by tone, from pale ochre to red-brown. Height drives normal, AO and roughness; powdery
 // wrapped diffuse; fine detail fades with the pixel footprint.
 // params: x = scale, y = cracks, z = straw, w = tone.
@@ -129,11 +131,15 @@ struct Plaster {
     // Mud bricks under the coat: joint (0..1) and the brick's seed.
     joint: f32,
     brick_seed: f32,
+    // Trowel streaks (signed), for a faint tone along the strokes.
+    trowel: f32,
+    // Bare substrate in the shadow of the coat's broken edge.
+    undercut: f32,
 }
 
 // Mud bricks laid in 3D (courses along y, running bond along both x and z), so walls on any
 // face of a shape slice into a consistent bond, turning corners.
-fn mud_bricks(u: vec3<f32>, aa: f32) -> vec2<f32> {
+fn mud_bricks(u: vec3<f32>, n: vec3<f32>, aa: f32) -> vec2<f32> {
     let size = vec3<f32>(3.6, 1.2, 3.6);
     let row = floor(u.y / size.y);
     let off = select(0.0, 0.5, fract(row * 0.5) > 0.25);
@@ -141,9 +147,10 @@ fn mud_bricks(u: vec3<f32>, aa: f32) -> vec2<f32> {
     let id = floor(q);
     let f = fract(q) - 0.5;
     // Distance to the nearest joint in units of 10 cm, over the axes the face shows.
-    let dist = (0.5 - abs(f)) * size;
+    // The axis along the normal runs into the wall, so it shows no joint.
+    let dist = (0.5 - abs(f)) * size + step(vec3<f32>(0.7), abs(n)) * 1e3;
     let d = min(min(dist.x, dist.z), dist.y);
-    let joint = 1.0 - smoothstep(0.08 - aa, 0.14 + aa, d + (noise3(u * 2.0) - 0.5) * 0.06);
+    let joint = 1.0 - smoothstep(0.1 - aa, 0.16 + aa, d + (noise3(u * 2.0) - 0.5) * 0.06);
     return vec2<f32>(joint, hash3(id).x);
 }
 
@@ -191,7 +198,8 @@ fn plaster(u: vec3<f32>, n: vec3<f32>, t: vec3<f32>, b: vec3<f32>, cracks: f32, 
         let q = u - dir * along * 0.88;
         let streak = noise3(q * vec3<f32>(2.2) + kf * 7.0) - 0.5;
         let patch_n = smoothstep(0.42, 0.58, noise3(u * 0.32 + kf * 21.0));
-        h += streak * 0.05 * patch_n;
+        h += streak * 0.07 * patch_n;
+        o.trowel += streak * patch_n;
         h += patch_n * 0.04 - smoothstep(0.42, 0.5, noise3(u * 0.32 + kf * 21.0)) * 0.02;
     }
     h += (noise3(u * 9.0) - 0.5) * 0.012 * fine;
@@ -215,20 +223,23 @@ fn plaster(u: vec3<f32>, n: vec3<f32>, t: vec3<f32>, b: vec3<f32>, cracks: f32, 
     h -= crack * 0.08;
 
     // Spalling: the coat has fallen away in patches, showing mud bricks 1.5 cm below.
-    let sp = fbm3(u * 0.09 + 30.0) + (noise3(u * 0.8) - 0.5) * 0.1 + (noise3(u * 2.5) - 0.5) * 0.05;
-    let coat = 1.0 - smoothstep(0.6, 0.615, sp);
-    let mb = mud_bricks(u, aa);
-    let under = -0.15 - mb.x * 0.06 + (noise3(u * 3.0) - 0.5) * 0.03;
+    // The edge is a sharp step down, crumbly in outline and broken rough along its top.
+    let crumb = noise3(u * 7.0 + 11.0) - 0.5;
+    let sp = fbm3(u * 0.09 + 30.0) + (noise3(u * 0.8) - 0.5) * 0.1 + (noise3(u * 2.5) - 0.5) * 0.05 + crumb * 0.03 * fine;
+    let coat = 1.0 - smoothstep(0.6, 0.6 + max(0.004, 0.4 * fw), sp);
+    let mb = mud_bricks(u, n, aa);
+    let under = -0.2 - mb.x * 0.1 + (noise3(u * 3.0) - 0.5) * 0.04;
+    o.edge = smoothstep(0.575, 0.6, sp) * coat;
+    h -= o.edge * (0.02 + 0.05 * max(crumb, 0.0));
     h = mix(under, h, coat);
     o.coat = coat;
-    o.edge = smoothstep(0.56, 0.6, sp) * coat;
-    h -= o.edge * 0.03;
+    o.undercut = (1.0 - coat) * (1.0 - smoothstep(0.6, 0.66, sp));
     o.joint = mb.x;
     o.brick_seed = mb.y;
 
     // Straw: shows where the surface is worn, more in the bare bricks.
     let exposed = smoothstep(0.35, 0.65, noise3(u * 0.25 + 40.0)) * coat + (1.0 - coat) * 0.8;
-    let s = straw_fibres(u, n, straw * 0.8 * (0.3 + 0.7 * exposed), aa) * step(0.01, straw);
+    let s = straw_fibres(u, n, straw * 0.8 * (0.5 + 0.5 * exposed), aa) * step(0.01, straw);
     o.straw = s * fine + s * (1.0 - fine) * 0.3;
     h += s * 0.012;
     o.crack = crack * coat;
@@ -270,21 +281,28 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Limewash remnants: a pale skin worn into patches and washed down in streaks.
     let wp = in.world;
     let streaks = noise3(vec3<f32>(u.x * 0.7 + u.z * 0.7, u.y * 0.06, 3.0));
-    let wash = smoothstep(0.56, 0.66, fbm3(u * 0.12 + 70.0) + streaks * 0.25) * s.coat;
-    var albedo = mix(mud, vec3<f32>(0.68, 0.66, 0.6) * (0.9 + 0.1 * streaks), wash * 0.6);
+    // Limewash: patchy at several scales, thin in places, flaked off in small crisp holes.
+    let wash_n = fbm3(u * 0.12 + 70.0) + streaks * 0.25 + (noise3(u * 0.9 + 4.0) - 0.5) * 0.2;
+    let flake = smoothstep(0.14, 0.17, noise3(u * 6.0 + 8.0) + (noise3(u * 17.0) - 0.5) * 0.12 * fine);
+    let thick = 0.35 + 0.35 * noise3(u * 0.5 + 9.0);
+    let wash = smoothstep(0.56, 0.66, wash_n) * flake * s.coat;
+    mud *= 1.0 + s.trowel * 0.12;
+    var albedo = mix(mud, vec3<f32>(0.68, 0.66, 0.6) * (0.9 + 0.1 * streaks), wash * thick);
 
-    // Under the coat: mud bricks, darker and redder, in muddy joints; a pale broken edge.
-    var brick = mud * vec3<f32>(0.78, 0.7, 0.66) * (0.8 + 0.4 * s.brick_seed);
-    brick = mix(brick, mud * 0.85, s.joint);
+    // Under the coat: sun-dried mud bricks, darker and redder than the plaster, gritty, each
+    // its own shade, laid in paler sandy mortar.
+    let grit = mix(1.0, 0.8 + 0.4 * noise3(u * 14.0 + 3.0), fine);
+    var brick = vec3<f32>(0.38, 0.2, 0.11) * (0.75 + 0.5 * s.brick_seed) * grit;
+    brick = mix(brick, vec3<f32>(0.42, 0.34, 0.24) * grit, s.joint);
     albedo = mix(brick, albedo, s.coat);
-    albedo = mix(albedo, mud * 1.2 + vec3<f32>(0.03), s.edge * 0.6);
+    albedo = mix(albedo, mud * 1.1, s.edge * 0.4);
     albedo = mix(albedo, vec3<f32>(0.5, 0.38, 0.16), s.straw * 0.85);
-    albedo *= 1.0 - 0.7 * s.crack;
+    albedo *= 1.0 - 0.55 * s.crack;
     // Rising damp darkens the foot of the wall; grime runs down from the top.
     albedo *= 1.0 - 0.3 * smoothstep(-0.3, -1.0, wp.y + (noise3(u * 0.2) - 0.5) * 0.4);
     albedo *= 1.0 - 0.15 * smoothstep(0.5, 0.8, streaks) * smoothstep(-0.2, 0.8, wp.y);
 
-    let ao = (1.0 - 0.6 * s.crack) * (1.0 - 0.45 * (1.0 - s.coat)) * (1.0 - 0.3 * s.joint * (1.0 - s.coat));
+    let ao = (1.0 - 0.45 * s.crack) * (1.0 - 0.12 * (1.0 - s.coat)) * (1.0 - 0.4 * s.undercut) * (1.0 - 0.35 * s.joint * (1.0 - s.coat));
     var rough = mix(0.9, 0.97, wash);
     rough = mix(rough, 0.6, s.straw);
     let kappa = length(fwidth(n));

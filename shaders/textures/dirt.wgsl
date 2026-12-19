@@ -1,8 +1,10 @@
 // Dirt floor: packed earth in world space (sharp triplanar, one plane per cube face). Broad
-// swells, trodden clumps and grit make the height; where the floor has dried out, mud
-// cracks split it into polygons (two-pass voronoi border distance, some cells split again)
-// whose rims curl up and pale. Partly buried pebbles and finer gravel sit in it, each its
-// own stone colour, with a shadow ring around; a few straw bits and twigs lie on top. Damp
+// swells, trodden clods, crumbs and grit make the height; where the floor has dried out,
+// mud cracks split it into polygons (two-pass voronoi border distance, some cells split
+// again): rounded grooves that swell and pinch out, between plates whose rims curl up and
+// pale. Pebbles and finer gravel are domes sunk part-way into the soil, which is pushed up
+// and shaded around them; each has its own stone colour (grey, brown, ochre, the odd quartz
+// or basalt). A few straw bits and twigs lie on top. Damp
 // patches gather in the hollows, darker and with a soft sheen. Height drives the normal
 // (finite differences, surface gradient), AO and roughness; fine detail fades with the
 // pixel footprint.
@@ -131,11 +133,13 @@ fn voronoi_border(x: vec2<f32>, jitter: f32, seed: f32) -> vec3<f32> {
 }
 
 // Rounded, partly buried stones scattered in a jittered grid of `cell`-sized cells; keeps
-// a share `density` of the cells. Returns cover, height (10 cm units), seed, ring shadow.
-fn stones(u: vec2<f32>, cell: f32, density: f32, rmin: f32, rmax: f32, seed: f32) -> vec4<f32> {
+// a share `density` of the cells. Each is a dome sunk part-way into the soil, which is
+// pushed up a little around it. Returns cover, height above the soil (10 cm units), seed,
+// and the contact zone around the stone (for AO).
+fn stones(u: vec2<f32>, cell: f32, density: f32, rmin: f32, rmax: f32, seed: f32, fw: f32) -> vec4<f32> {
     let x = u / cell;
     let ip = floor(x);
-    var best = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    var best = vec4<f32>(0.0);
     for (var j = -1; j <= 1; j++) {
         for (var i = -1; i <= 1; i++) {
             let id = ip + vec2<f32>(f32(i), f32(j));
@@ -153,15 +157,15 @@ fn stones(u: vec2<f32>, cell: f32, density: f32, rmin: f32, rmax: f32, seed: f32
                 let ang = atan2(d.y, d.x);
                 let lump = 1.0 + 0.07 * sin(ang * 3.0 + r.x * 40.0) + 0.04 * sin(ang * 5.0 + r.y * 30.0);
                 let t = length(d) / (rad * lump);
-                let dome = sqrt(max(1.0 - t * t, 0.0));
-                let h = dome * rad * 0.7 - rad * 0.2 * r2.z;
-                let cover = 1.0 - smoothstep(0.92, 1.0, t);
-                let ring = (1.0 - smoothstep(1.0, 1.45, t)) * (1.0 - cover);
-                if h > best.y || cover > best.x {
-                    best = vec4<f32>(max(cover, best.x), max(h, best.y), fract(r.x * 7.31 + r2.z), max(ring, best.w));
-                } else {
-                    best.w = max(best.w, ring);
-                }
+                // Sunk by `bury` of its height; it breaks the soil at radius `te`.
+                let bury = 0.2 + 0.5 * r2.z;
+                let te = sqrt(1.0 - bury * bury);
+                let dome = sqrt(max(1.0 - t * t, 0.0)) - bury;
+                let aa_t = fw / rad;
+                let cover = 1.0 - smoothstep(te - aa_t, te + aa_t, t);
+                let contact = 1.0 - smoothstep(te, te + 0.7, t);
+                let h = max(dome, 0.0) * rad * 0.8 + contact * rad * 0.06;
+                best = vec4<f32>(max(cover, best.x), max(h, best.y), select(best.z, fract(r.x * 7.31 + r2.z), cover > best.x), max(contact * (1.0 - cover), best.w));
             }
         }
     }
@@ -176,7 +180,10 @@ fn ground(u: vec2<f32>, pebbles: f32, cracks: f32, fw: f32) -> Ground {
     var h = (fbm3(vec3<f32>(u * 0.12, 1.0)) - 0.5) * 0.5;
     h += (noise3(vec3<f32>(u * 0.9, 2.0)) - 0.5) * 0.08;
     h += (noise3(vec3<f32>(u * 3.1, 3.0)) - 0.5) * 0.03;
-    h += (noise3(vec3<f32>(u * 11.0, 4.0)) - 0.5) * 0.014 * fine;
+    // Crumbs and clods a centimetre or two across, then grit.
+    let clod = noise3(vec3<f32>(u * 5.5, 12.0));
+    h += clod * clod * 0.045 * (1.0 - smoothstep(0.08, 0.2, fw));
+    h += (noise3(vec3<f32>(u * 11.0, 4.0)) - 0.5) * 0.016 * fine;
 
     // Mud cracks: polygons a couple of decimetres across, only where the floor dried out;
     // their edges curl up, and some cells are split again by finer cracks.
@@ -184,28 +191,34 @@ fn ground(u: vec2<f32>, pebbles: f32, cracks: f32, fw: f32) -> Ground {
     let warp = vec2<f32>(noise3(vec3<f32>(u * 0.6, 6.0)), noise3(vec3<f32>(u * 0.6, 7.0))) - 0.5;
     let vb = voronoi_border(u / 2.4 + warp * 0.35, 0.85, 8.0);
     let bd = vb.x * 2.4;
-    let width = (0.025 + 0.06 * cracks * noise3(vec3<f32>(u * 0.5, 9.0))) * region;
+    // Width swells and pinches along a crack, so some stretches close up entirely.
+    let pinch = smoothstep(0.25, 0.55, noise3(vec3<f32>(u * 0.9, 14.0)));
+    let width = (0.02 + 0.07 * cracks * noise3(vec3<f32>(u * 0.5, 9.0))) * region * pinch;
     let aa = fw * 0.75;
-    var crack = 1.0 - smoothstep(width - aa, width + aa, bd);
+    // A rounded groove: deepest mid-crack, its walls catching some light.
+    var crack = (1.0 - smoothstep(0.0, width + aa, bd)) * smoothstep(0.0, 0.015, width);
     let vb2 = voronoi_border(u / 1.1 + warp * 0.5 + 3.7, 0.9, 10.0);
     let sub = step(0.55, hash3(vec3<f32>(vb.yz, 11.0)).x) * region;
     let w2 = width * 0.45 * sub;
-    crack = max(crack, (1.0 - smoothstep(w2 - aa, w2 + aa, vb2.x * 1.1)) * step(0.02, w2));
+    crack = max(crack, (1.0 - smoothstep(0.0, w2 + aa, vb2.x * 1.1)) * step(0.01, w2));
+    crack *= crack * (3.0 - 2.0 * crack);
+    // Plates dish: their rims curl up, most of all right at the crack.
     let rim = smoothstep(0.35, 0.0, bd) * region;
-    h += rim * 0.05;
-    h -= crack * (0.12 + 0.1 * cracks);
+    let lip = smoothstep(width + 0.12, width, bd) * region * pinch;
+    h += rim * 0.04 + lip * 0.03;
+    h -= crack * (0.1 + 0.08 * cracks);
     o.crack = crack;
     o.rim = rim;
 
     // Pebbles: a few stones and finer gravel, sitting in the earth.
-    let big = stones(u, 1.3, 0.12 + 0.4 * pebbles, 0.12, 0.42, 20.0);
-    let small = stones(u, 0.45, 0.1 + 0.45 * pebbles, 0.04, 0.12, 30.0);
+    let big = stones(u, 1.3, 0.12 + 0.4 * pebbles, 0.12, 0.42, 20.0, fw);
+    let small = stones(u, 0.45, 0.1 + 0.45 * pebbles, 0.04, 0.12, 30.0, fw);
     let sm_fade = 1.0 - smoothstep(0.02, 0.05, fw);
     o.pebble = max(big.x, small.x * sm_fade);
     o.pebble_seed = select(small.z, big.z, big.x > 0.5);
     o.ring = max(big.w, small.w * sm_fade);
-    h = max(h, h * (1.0 - big.x) + big.y + h * 0.3);
-    h = mix(h, h + small.y, small.x * sm_fade);
+    // Stones sit on the soil, partly into the crack floors too.
+    h += max(big.y, small.y * sm_fade);
 
     // Straw and twigs: thin short segments in sparse cells.
     let bc = floor(u / 2.0);
@@ -289,14 +302,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     albedo *= mix(1.0, 0.85 + 0.3 * noise3(p * 9.0 + 3.0), fine);
     // Dry rims of the crack polygons are paler; crack floors dark.
     albedo = mix(albedo, albedo * 1.25 + vec3<f32>(0.02, 0.018, 0.012), gr.rim * 0.6);
-    albedo = mix(albedo, albedo * 0.35, gr.crack);
+    albedo = mix(albedo, albedo * vec3<f32>(0.62, 0.6, 0.6), gr.crack);
 
-    // Pebbles: greys, browns, an odd pale quartz or dark basalt, each its own.
+    // Pebbles: grey, brown and ochre, an odd pale quartz or dark basalt, each its own.
     let ps = gr.pebble_seed;
-    var stone = mix(vec3<f32>(0.2, 0.19, 0.17), vec3<f32>(0.27, 0.19, 0.12), smoothstep(0.3, 0.6, ps));
-    stone = mix(stone, vec3<f32>(0.42, 0.4, 0.36), step(0.93, ps));
-    stone = mix(stone, vec3<f32>(0.08, 0.08, 0.085), step(ps, 0.1));
-    stone *= 0.85 + 0.3 * fract(ps * 13.7);
+    var stone = mix(vec3<f32>(0.23, 0.22, 0.2), vec3<f32>(0.25, 0.17, 0.11), smoothstep(0.25, 0.45, ps));
+    stone = mix(stone, vec3<f32>(0.36, 0.26, 0.13), smoothstep(0.6, 0.75, ps));
+    stone = mix(stone, vec3<f32>(0.46, 0.44, 0.4), step(0.94, ps));
+    stone = mix(stone, vec3<f32>(0.075, 0.075, 0.08), step(ps, 0.07));
+    stone *= 0.8 + 0.4 * fract(ps * 13.7);
     stone *= 0.9 + 0.2 * noise3(p * 6.0 + ps * 30.0);
     // Dust clings to the stones' lower flanks.
     stone = mix(stone, albedo, 0.35 * (1.0 - saturate(dot(n, n_geo) * 2.0 - 1.0)));
@@ -308,8 +322,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let wet = smoothstep(0.62 - 0.45 * moisture, 0.72 - 0.45 * moisture, wet_n - h * 0.5) * step(0.001, moisture);
     albedo = mix(albedo, pow(albedo, vec3<f32>(1.3)) * 0.6, wet * (1.0 - gr.pebble * 0.4));
 
-    let ao = (1.0 - 0.55 * gr.ring) * (1.0 - 0.6 * gr.crack) * (1.0 - 0.25 * smoothstep(0.0, -0.3, h));
-    var rough = mix(0.93, 0.72, gr.pebble);
+    let ao = (1.0 - 0.35 * gr.ring * gr.ring) * (1.0 - 0.5 * gr.crack) * (1.0 - 0.25 * smoothstep(0.0, -0.3, h));
+    // Dry crusts are dull, moist earth less so, the stones smoother still.
+    var rough = mix(0.9, 0.97, gr.rim);
+    rough = mix(rough, 0.68 + 0.15 * fract(ps * 5.1), gr.pebble);
     rough = mix(rough, 0.42, wet);
     let kappa = length(fwidth(n));
     rough = sqrt(rough * rough + min(2.0 * kappa * kappa, 0.18));

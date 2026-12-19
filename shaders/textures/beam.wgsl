@@ -5,8 +5,8 @@
 // checks and saw marks. Side faces are hewn: overlapping adze scallops leave shallow
 // dishes with ridges between them, deep seasoning checks split the faces along the grain,
 // and the corners keep wane with scraps of bark. Grime: overall soot darkening, pale dust
-// on top, mud splash and damp at the foot, dark wet seep streaks and ochre iron stains,
-// and an iron staple bleeding rust. Height drives normals, cavity and grime.
+// on top, mud splash and damp at the foot, dark wet seep streaks and ochre iron stains.
+// Height drives normals, cavity and grime.
 // params: x = scale (feature density), y = grime, z = cracks, w = tone.
 
 // Integer PCG hash on the float's bits, and value noise and fbm on it.
@@ -112,12 +112,12 @@ fn checks(a: vec2<f32>, cell: vec2<f32>, width: f32, fp: f32, odds: f32, salt: f
 /// Half-size of the gallery cube, for the wane at its vertical edges.
 const HALF: f32 = 0.8;
 
-/// One point on the beam: height (beam units), ring phase, check, cut id, bark cover.
+/// One point on the beam: height (beam units), ring phase, check, fibre streak, bark cover.
 struct Beam {
     h: f32,
     ring: f32,
     check: f32,
-    cut: f32,
+    fibre: f32,
     bark: f32,
     /// How deep in its adze dish the point lies, 0 on a ridge to 1 at the bottom.
     dish: f32,
@@ -133,45 +133,61 @@ fn ring_phase(p: vec3<f32>, scale: f32) -> f32 {
     return r * 22.0;
 }
 
+// Polynomial smooth minimum: blends where two adze cuts meet into a soft ridge.
+fn smin(a: f32, b: f32, k: f32) -> f32 {
+    let h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+    return mix(b, a, h) - k * h * (1.0 - h);
+}
+
 // A hewn side face at (s across, y up), object units.
 fn side(a: vec2<f32>, p: vec3<f32>, scale: f32, cracks: f32, edge: f32, fade: f32, fp: f32) -> Beam {
     let q = a * scale;
-    // Adze scallops: one shallow dish per cell, rows offset; the surface is the deepest cut.
-    let cell = vec2<f32>(1.0, 0.62);
+    // Adze scallops: one shallow dish per cell, longer along the grain than across, rows
+    // offset. Neighbouring cuts blend through a smooth minimum, so the ridges between
+    // them are soft and no cell reads as a flat facet.
+    let cell = vec2<f32>(0.5, 0.8);
     let g = q / cell;
     let c0 = floor(g);
     var h = 0.0;
-    var cut = 0.0;
+    var best = 0.0;
     var dish_k = 0.0;
+    var chatter = 0.0;
     for (var j = -1; j <= 1; j++) {
         for (var i = -1; i <= 1; i++) {
             let c = c0 + vec2<f32>(f32(i), f32(j));
             let rh = hash3(vec3<f32>(c, 21.0));
-            let centre = (c + 0.5 + (rh.xy - 0.5) * 0.6) * cell;
-            let ang = 0.3 + (rh.z - 0.5) * 0.6;
+            let centre = (c + 0.5 + (rh.xy - 0.5) * 0.5) * cell;
+            let ang = (rh.z - 0.5) * 0.5;
             let d = q - centre;
-            let dr = vec2<f32>(cos(ang) * d.x + sin(ang) * d.y, -sin(ang) * d.x + cos(ang) * d.y) / (cell * vec2<f32>(0.9, 1.05));
-            let depth = 0.03 + 0.03 * rh.x;
+            let dl = vec2<f32>(cos(ang) * d.x + sin(ang) * d.y, -sin(ang) * d.x + cos(ang) * d.y);
+            let dr = dl / (cell * vec2<f32>(0.95, 0.9));
+            let depth = 0.05 + 0.05 * rh.x;
+            let k = max(1.0 - dot(dr, dr), 0.0);
             // Deeper where the blade bit in, shallower where the chip broke away.
-            let dish = -depth * max(1.0 - dot(dr, dr), 0.0) * (1.0 + 0.5 * dr.y);
-            if dish < h {
-                h = dish;
-                cut = rh.y;
-                dish_k = max(1.0 - dot(dr, dr), 0.0);
+            let dish = -depth * k * (1.0 + 0.4 * dr.y);
+            h = smin(h, dish, 0.007);
+            if dish < best {
+                best = dish;
+                dish_k = k;
+                // Blade chatter: fine ripples across the grain inside this cut.
+                chatter = sin(dl.y * (70.0 + 50.0 * rh.y) + rh.x * 6.0) * rh.z;
             }
         }
     }
-    // Torn fibres inside the cuts.
-    h += (noise3(vec3<f32>(q.x * 30.0, q.y * 1.2, 4.0)) - 0.5) * 0.006 * fade;
-    // Uneven hewing at large scale.
-    h += (fbm3(vec3<f32>(q * vec2<f32>(0.8, 0.25), 3.0)) - 0.5) * 0.05;
+    h += chatter * 0.0004 * dish_k * dish_k * fade;
+    // Fibres: fine stringy relief along the grain (1-2 mm), two octaves, torn up a little
+    // more inside the cuts.
+    let fib = noise3(vec3<f32>(q.x * 70.0, q.y * 2.5, 4.0)) * 0.6 + noise3(vec3<f32>(q.x * 170.0, q.y * 6.0, 7.0)) * 0.4;
+    h += (fib - 0.5) * 0.007 * (0.6 + 0.6 * dish_k) * fade;
+    // Uneven hewing at large scale (one octave is enough at this size).
+    h += (noise3(vec3<f32>(q * vec2<f32>(0.8, 0.25), 3.0)) - 0.5) * 0.04;
     // Raised latewood: the ring lines run up the face.
     let ring = ring_phase(p, scale);
     let late = smoothstep(0.55, 0.92, fract(ring)) * (1.0 - smoothstep(0.94, 1.0, fract(ring)));
     h += late * 0.003 * fade;
     // Seasoning checks: long splits along the grain.
     let check = checks(vec2<f32>(q.y, q.x), vec2<f32>(3.6, 0.6), 0.015 + 0.04 * cracks, fp, 0.25 + 0.6 * cracks, 5.0) * step(0.01, cracks);
-    h -= check * 0.06;
+    h -= check * 0.05;
     // Wane: the corner keeps the log's round, with bark scraps on it.
     let w = 0.12 + 0.08 * noise3(vec3<f32>(q.y * 0.6, 1.0, 5.0));
     let wane = 1.0 - smoothstep(0.0, w, edge);
@@ -179,7 +195,7 @@ fn side(a: vec2<f32>, p: vec3<f32>, scale: f32, cracks: f32, edge: f32, fade: f3
     let bark = smoothstep(0.35, 0.6, wane + (noise3(vec3<f32>(q.y * 1.2, edge * 8.0, 2.0)) - 0.5) * 0.6);
     let furrow = 1.0 - abs(noise3(vec3<f32>(q.x * 3.0, q.y * 2.0, 9.0)) * 2.0 - 1.0);
     h += bark * (0.01 + 0.008 * furrow);
-    return Beam(h, late, check, cut, bark, dish_k);
+    return Beam(h, late, check, fib, bark, dish_k);
 }
 
 // The end grain at (x, z), object units: rings, radial checks from the pith, saw marks.
@@ -244,13 +260,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let gs = (hs - b.h) / (e * scale);
     let gt = (ht - b.h) / (e * scale);
     let n_geo = facing(in.normal, in.world);
-    let n = normalize(n_geo - (s_axis2 * gs + t_axis * gt) * 1.4);
+    // Soft-clamped slope: crack walls are near vertical, and an unbounded slope tips the
+    // normal past the horizon, where it catches light as thin white slivers.
+    let g0 = vec2<f32>(gs, gt) * 1.4;
+    let g = g0 / sqrt(1.0 + dot(g0, g0) / 9.0);
+    let n = normalize(n_geo - s_axis2 * g.x - t_axis * g.y);
 
-    // Wood: tone, per-cut tint, darker latewood; end grain soaks up dirt and reads darker.
+    // Wood: tone, darker latewood; end grain soaks up dirt and reads darker.
     var wood = mix(vec3<f32>(0.4, 0.27, 0.15), vec3<f32>(0.19, 0.115, 0.06), tone);
-    wood *= (0.94 + 0.12 * b.cut) * mix(1.15, 0.72, b.dish * b.dish);
-    wood *= 1.0 - mix(0.12, 0.32, f32(is_end)) * b.ring * mix(0.5, 1.0, fade);
-    let fibre = noise3(vec3<f32>(a.x * scale * 40.0, a.y * scale * select(1.5, 40.0, is_end), 2.0));
+    // Fresh-cut wood shows a touch paler at the bottom of each cut.
+    wood *= 1.0 + 0.06 * b.dish;
+    wood *= 1.0 - mix(0.22, 0.42, f32(is_end)) * b.ring * mix(0.5, 1.0, fade);
+    // Fibre streaks on the sides; fine noise on the end grain.
+    let fibre = select(b.fibre, noise3(vec3<f32>(a * scale * 40.0, 2.0)), is_end);
     wood *= 1.0 + 0.16 * (fibre - 0.5) * fade;
     wood *= select(1.0, 0.75, is_end);
     var albedo = mix(wood, vec3<f32>(0.07, 0.05, 0.035) + 0.05 * b.bark * noise3(vec3<f32>(a * scale * 9.0, 4.0)), b.bark);
@@ -258,8 +280,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Grime: soot over all, heaviest in hollows; damp and mud at the foot.
     let q = p * scale;
     let macro_grime = fbm3(q * vec3<f32>(0.5, 0.25, 0.5) + 2.0);
-    let cavity = clamp(-b.h * 12.0, 0.0, 1.0);
-    let soot = grime * (0.5 + 0.45 * macro_grime + 0.35 * cavity);
+    // Soot gathers in hollows, but gently: strong cavity soot would outline every adze cut.
+    let cavity = clamp(-b.h * 6.0, 0.0, 1.0);
+    let soot = grime * (0.5 + 0.45 * macro_grime + 0.15 * cavity);
     albedo = mix(albedo, vec3<f32>(0.05, 0.042, 0.035), clamp(soot, 0.0, 0.85));
     let foot = smoothstep(-0.2, -0.75, p.y + (noise3(q * vec3<f32>(2.0, 1.0, 2.0)) - 0.5) * 0.3);
     let damp = clamp(foot * (0.4 + grime) + grime * 0.2, 0.0, 1.0);
@@ -275,27 +298,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Dust settles on whatever faces up.
     let dust = smoothstep(0.6, 0.95, ng.y) * (0.3 + 0.5 * grime) * smoothstep(0.3, 0.7, fbm3(q * 2.0)) * (1.0 - cavity);
     albedo = mix(albedo, vec3<f32>(0.22, 0.2, 0.17), dust * 0.7);
-    // Checks: deep and dark.
-    albedo = mix(albedo, vec3<f32>(0.025, 0.02, 0.015), smoothstep(0.2, 0.8, b.check));
+    // Checks: the inner walls are fresher, darker wood; occlusion does the rest.
+    albedo *= 1.0 - 0.45 * smoothstep(0.2, 0.8, b.check);
 
-    // An iron staple on each side face, bleeding rust below.
-    let fh = hash3(vec3<f32>(sign(ng.x) * 3.0 + sign(ng.z), 1.0, 2.0));
-    let sc = vec2<f32>((fh.x - 0.5) * 0.6, (fh.y - 0.3) * 0.6);
-    let sd = a - sc;
-    let bar = length(vec2<f32>(max(abs(sd.x) - 0.12, 0.0), sd.y));
-    let staple = (1.0 - smoothstep(0.012, 0.016 + fp / scale, bar)) * f32(!is_end) * f32(in.data.w > 0.5);
-    let rust_run = exp(-pow(sd.x / 0.1, 4.0)) * smoothstep(0.0, -0.05, sd.y) * (1.0 - smoothstep(-0.05, -0.45, sd.y)) * f32(!is_end) * f32(in.data.w > 0.5);
-    let rust = rust_run * smoothstep(0.35, 0.65, noise3(vec3<f32>(a.x * 40.0, a.y * 4.0, 1.0)));
-    albedo = mix(albedo, vec3<f32>(0.24, 0.085, 0.03), rust * 0.7);
-    albedo = mix(albedo, vec3<f32>(0.12, 0.06, 0.03) * (0.7 + 0.6 * noise3(vec3<f32>(a * 80.0, 3.0))), staple);
-    let n_final = normalize(n + (n_geo - n) * staple * 0.6 + t_axis * staple * clamp(-sd.y / 0.016, -1.0, 1.0) * 0.5);
-
-    let ao = (1.0 - 0.75 * smoothstep(0.2, 0.8, b.check)) * mix(0.75, 1.0, 1.0 - cavity);
+    // Never below ~0.35: light still reaches into a check.
+    let ao = max((1.0 - 0.45 * smoothstep(0.2, 0.8, b.check)) * mix(0.75, 1.0, 1.0 - cavity), 0.35);
+    let n_final = n;
     let view = normalize(scene.eye_time.xyz - in.world);
     let l = scene.dir_direction.xyz;
     let sun = scene.dir_color.rgb * scene_dir_lit(in.world, n_geo);
     var col = albedo * scene_light(in.world, n_final) * ao;
-    let rough = clamp(mix(0.82, 0.4, damp * 0.7) - seep * 0.45 + dust * 0.15 - staple * 0.3, 0.2, 1.0);
+    let rough = clamp(mix(0.82, 0.4, damp * 0.7) - seep * 0.45 + dust * 0.15, 0.2, 1.0);
     col += sun * ggx(n_final, view, l, rough) * ao;
     let env = scene.ambient.rgb * (0.6 + 0.6 * smoothstep(-0.3, 0.6, reflect(-view, n_final).y));
     col += env * env_fresnel(dot(n_final, view), rough) * ao;

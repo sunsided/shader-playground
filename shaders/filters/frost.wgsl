@@ -1,18 +1,22 @@
 // Frosted window: ice ferns grow in from the edges of the pane over a granular frost film.
 // - Growth: a ragged front (rounded-rect edge distance plus fbm) decides where ice has
 //   reached; coverage pushes it toward the centre. Ice is thickest at the frame.
-// - Ferns: distance fields in three layers of scale. Each seed grows a gently curved stem
+// - Ferns: distance fields in three layers of scale. Each seed grows an arcing stem
 //   pointing roughly inward; side branches leave at the 60-degree angle of hexagonal ice
-//   (alternating sides, lengths varied per branch), and twigs leave the branches the same
-//   way: three levels. Lines thin toward their tips and carry a soft scattering halo, so
-//   ferns read feathery rather than inked. Small ferns crowd the edges.
-// - Film: fine needles (noise stretched at +-30 degrees around the local growth direction)
-//   under a grainy haze, with a feathered growth front and a band of fogged condensation
-//   just past it.
-// - Optics: the scene is blurred by a disc proportional to the ice thickness, bent by the
-//   needle field and fern relief, dimmed and lifted toward milky blue-white by scattered
-//   light. Lines thinner than a pixel are drawn a pixel wide but fainter (no aliasing).
-// - Glints: sparse facets on ridges catch the light and twinkle, slightly prismatic.
+//   at irregular spacing (different per side), with varied lengths, each curving forward
+//   by its own amount; twigs leave the branches the same way: three levels. Lines taper
+//   to hairlines at their tips and carry a soft scattering halo, so ferns read feathery
+//   rather than inked. Seeds start only inside the ice and ferns stop just past the front.
+//   Small ferns crowd the edges.
+// - Film: crystal plates (a voronoi) with faint seams, each with its own needle direction
+//   (noise stretched at +-30 degrees around it), tilt and tone, under a grainy haze, with
+//   a feathered growth front and a band of fogged condensation just past it.
+// - Optics: the scene is blurred by a disc proportional to the ice thickness (20 taps,
+//   rotated by interleaved gradient noise), bent by plate tilt, needles and fern relief,
+//   dimmed and lifted toward milky blue-white by scattered light. Lines thinner than a
+//   pixel are drawn a pixel wide but fainter (no aliasing).
+// - Glints: sparse facets on ridges catch the light and twinkle, slightly prismatic;
+//   plates tilted toward the light flash softly.
 // params: coverage = how far the ice has grown, blur = scattering blur radius (pixels),
 //         scale = fern size (cells per screen height), sparkle = glint strength
 
@@ -72,21 +76,29 @@ const SIN_A: f32 = 0.8660254;
 const COT_A: f32 = 0.5773503;
 
 /// Side branches off a stem along +s of length `len`, alternating sides: distance to the
-/// nearest branch, with its coordinates (along it, across it signed) and its length.
+/// nearest branch, its coordinates (along it, across it signed, bent) and its length.
+/// Roots are spaced irregularly (a monotonic warp of the stem coordinate, different per
+/// side) and every branch curves forward by its own amount.
 fn branches(s: f32, t: f32, len: f32, spacing: f32, ratio: f32, salt: f32) -> vec4<f32> {
     let tt = abs(t);
     let side = select(0.0, 0.5, t < 0.0);
+    // Warp slope stays below 1, so the root order is kept while gaps vary about 2:1.
+    let ph = salt * 1.7 + side * 9.0;
+    let sw = s + spacing * (0.3 * sin(s / spacing * 1.3 + ph) + 0.12 * sin(s / spacing * 3.1 + ph * 2.3));
     // Where a 60-degree line through this point meets the stem, snapped to a branch root.
-    let meet = s - tt * COT_A - side * spacing;
+    let meet = sw - tt * COT_A - side * spacing;
     let k = clamp(round(meet / spacing), 1.0, max(floor(len / spacing) - 1.0, 1.0));
     let root = k * spacing;
     // Ragged lengths, not a tapering "tree": a slow taper, wide per-branch variation and the
     // odd branch that runs long and becomes a frond of its own.
-    let hv = hash21(vec2<f32>(k + side * 7.0, salt));
-    let vary = select(0.3 + 1.0 * hv, 1.6, hv > 0.93);
-    let blen = len * ratio * (0.4 + 0.6 * max(1.0 - root / len, 0.0)) * vary;
+    let hb = hash22(vec2<f32>(k + side * 7.0, salt));
+    let vary = select(0.25 + 1.05 * hb.x, 1.7, hb.x > 0.92);
+    let blen = len * ratio * (0.35 + 0.65 * max(1.0 - root / len, 0.0)) * vary;
     let along = tt / SIN_A + (meet - root) * 0.5;
-    let across = (meet - root) * SIN_A;
+    // Bend toward the tip of the stem, more for some branches than others.
+    let bend = (0.06 + 0.5 * hb.y * hb.y) / max(blen, 1e-3);
+    let ac = max(along, 0.0);
+    let across = (meet - root) * SIN_A - bend * ac * ac;
     let past = max(along - blen, 0.0) + max(-along, 0.0);
     return vec4<f32>(length(vec2<f32>(across, past)), along, across, blen);
 }
@@ -104,17 +116,21 @@ fn line(d: f32, w: f32, pxc: f32) -> f32 {
 fn fern(s: f32, t: f32, len: f32, salt: f32, twigs: f32, pxc: f32) -> vec2<f32> {
     let along = clamp(s / len, 0.0, 1.0);
     let stem = length(vec2<f32>(t, max(s - len, 0.0) + max(-s, 0.0)));
-    let b = branches(s, t, len, 0.065, 0.55, salt);
+    let b = branches(s, t, len, 0.07, 0.55, salt);
     let bfrac = clamp(b.y / max(b.w, 1e-3), 0.0, 1.0);
-    let w_stem = 0.0065 * (1.0 - 0.7 * along) + 0.0015;
-    let w_branch = 0.004 * (1.0 - 0.7 * bfrac) * (1.0 - 0.5 * along) + 0.001;
+    // Widths taper from base to tip at every level, down to a hairline.
+    let w_stem = 0.0075 * (1.0 - 0.8 * along) + 0.001;
+    let w_branch = 0.0045 * (1.0 - 0.85 * bfrac) * (1.0 - 0.5 * along) + 0.0006;
     // Crystals thin out toward the tips, so fronds fade into the glass.
-    var cov = max(line(stem, w_stem, pxc), line(b.x, w_branch, pxc) * 0.9 * (1.0 - 0.5 * bfrac)) * (1.0 - 0.45 * along);
+    // The stem grows out of the film rather than starting with a blunt cap.
+    let rise = smoothstep(0.0, 0.08, along);
+    var cov = max(line(stem, w_stem, pxc) * rise, line(b.x, w_branch, pxc) * 0.85 * (1.0 - 0.6 * bfrac)) * (1.0 - 0.5 * along);
     var d = min(stem - w_stem, b.x - w_branch);
     if twigs > 0.0 {
-        let tw = branches(b.y, b.z, b.w, 0.03, 0.5, salt + 3.1);
-        cov = max(cov, line(tw.x, 0.0011, pxc) * 0.75 * twigs);
-        d = min(d, tw.x - 0.0011);
+        let tw = branches(b.y, b.z, b.w, 0.024, 0.55, salt + 3.1);
+        let tfrac = clamp(tw.y / max(tw.w, 1e-3), 0.0, 1.0);
+        cov = max(cov, line(tw.x, 0.0014 * (1.0 - 0.7 * tfrac), pxc) * 0.7 * twigs * (1.0 - 0.5 * bfrac));
+        d = min(d, tw.x - 0.001);
     }
     return vec2<f32>(cov, d);
 }
@@ -147,7 +163,8 @@ fn fern_layer(p: vec2<f32>, aspect: f32, scale: f32, salt: f32, twigs: f32, pxc:
             let h = vec4<f32>(hash22(cell + salt), hash22(cell + salt + 23.9));
             let seed = cell + 0.5 + (h.xy - 0.5) * 0.7;
             let sc = seed / scale;
-            let grown = growth(sc, aspect, 2) + (h.w - 0.5) * 0.15;
+            // Only seeds well inside the ice: ferns lead the front, they don't float ahead of it.
+            let grown = growth(sc, aspect, 2) - 0.03;
             if grown < 0.0 {
                 continue;
             }
@@ -160,8 +177,9 @@ fn fern_layer(p: vec2<f32>, aspect: f32, scale: f32, salt: f32, twigs: f32, pxc:
             let rel = p - seed;
             let len = (0.45 + 0.55 * h.w) * clamp(grown * 6.0, 0.15, 1.0);
             let s = dot(rel, dir);
-            let curve = (h.w - 0.5) * 0.7;
-            let t = dot(rel, vec2<f32>(-dir.y, dir.x)) - curve * s * s;
+            // Stems arc, some strongly, with a slight S toward the tip.
+            let curve = (h.w - 0.5) * 1.3;
+            let t = dot(rel, vec2<f32>(-dir.y, dir.x)) - curve * s * s * (1.0 - 0.5 * s / len);
             let f = fern(s, t, len, h.x * 91.0, twigs, pxc);
             best = vec2<f32>(max(best.x, f.x * (0.5 + 0.5 * fract(h.x * 7.31))), min(best.y, f.y));
         }
@@ -179,7 +197,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let c = centred(in.uv, aspect);
     let px = 1.0 / post.size.y;
     let g = growth(c, aspect, 5);
-    let ice_zone = smoothstep(-0.02, 0.12, g);
 
     // Ferns in three layers of scale, each line with a soft halo of scattering.
     let s1 = params.scale;
@@ -193,7 +210,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Ferns are masked out past the front anyway: skip them in the clear middle.
     var f1 = vec2<f32>(0.0, 1e3);
     var f2 = vec2<f32>(0.0, 1e3);
-    if g > -0.1 {
+    if g > -0.07 {
         f1 = fern_layer(cw * s1, aspect, s1, 0.0, tw1, px * s1);
         f2 = fern_layer(cw * s2, aspect, s2, 57.0, tw2, px * s2);
     }
@@ -201,18 +218,47 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if g > 0.04 {
         f3 = fern_layer(cw * s3, aspect, s3, 131.0, 0.0, px * s3);
     }
+    // Ferns stop just past the front instead of reaching into the clear middle.
+    let reach = smoothstep(-0.07, 0.0, g);
     let line1 = f1.x;
-    let line2 = f2.x;
-    let line3 = f3.x * smoothstep(0.04, 0.16, g);
-    let halo = smoothstep(-0.1, 0.0, g) * (exp(-max(f1.y / s1, 0.0) / (5.0 * px)) * 0.5 + exp(-max(f2.y / s2, 0.0) / (3.5 * px)) * 0.4 + exp(-max(f3.y / s3, 0.0) / (2.5 * px)) * 0.3);
-    let ferns = clamp(line1 + line2 * 0.85 + line3 * 0.7, 0.0, 1.0) * smoothstep(-0.1, 0.0, g);
+    // Ferns compete for the water: smaller ones give way near bigger ones.
+    let line2 = f2.x * smoothstep(0.004, 0.025, f1.y / s1);
+    let line3 = f3.x * smoothstep(0.04, 0.16, g) * smoothstep(0.003, 0.015, min(f1.y / s1, f2.y / s2));
+    let halo = reach * (exp(-max(f1.y / s1, 0.0) / (6.0 * px)) * 0.5 + exp(-max(f2.y / s2, 0.0) / (4.0 * px)) * 0.4 + exp(-max(f3.y / s3, 0.0) / (2.5 * px)) * 0.3);
+    let ferns = clamp(line1 * 1.1 + line2 * 0.8 + line3 * 0.6, 0.0, 1.0) * reach;
 
-    // Film: fine needles growing inward (two stretched noises at +-30 degrees around the
-    // local growth direction), under a grainy haze, with a feathered front.
+    // Plates: crystal domains (a voronoi of the pane), each with its own needle direction,
+    // tilt and tone; their grain boundaries show as faint seams.
+    let pv = c * 11.0;
+    let pb = floor(pv);
+    var d1 = 9.0;
+    var d2 = 9.0;
+    var pid = vec2<f32>(0.0);
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let id = pb + vec2<f32>(f32(x), f32(y));
+            let d = length(pv - id - hash22(id + 71.0));
+            if d < d1 {
+                d2 = d1;
+                d1 = d;
+                pid = id;
+            } else if d < d2 {
+                d2 = d;
+            }
+        }
+    }
+    let ph = vec4<f32>(hash22(pid + 5.0), hash22(pid + 13.0));
+    let seam = 1.0 - smoothstep(0.0, 0.05, d2 - d1);
+    let tilt = (ph.zw - 0.5) * 0.9;
+
+    // Film: fine needles growing roughly inward (two stretched noises at +-30 degrees
+    // around the plate's growth direction), under a grainy haze, with a feathered front.
     let v = c / vec2<f32>(aspect * 0.5, 0.5);
     let v3 = v * v * v;
-    let inward = -v3 / max(length(v3), 1e-4);
-    let pf = c * 160.0;
+    let inward0 = -v3 / max(length(v3), 1e-4);
+    let ra = (ph.x - 0.5) * 1.6;
+    let inward = vec2<f32>(inward0.x * cos(ra) - inward0.y * sin(ra), inward0.x * sin(ra) + inward0.y * cos(ra));
+    let pf = c * 160.0 + ph.xy * 50.0;
     let ca = vec2<f32>(dot(inward, vec2<f32>(0.866, 0.5)), dot(inward, vec2<f32>(-0.5, 0.866)));
     let cb = vec2<f32>(dot(inward, vec2<f32>(0.866, -0.5)), dot(inward, vec2<f32>(0.5, 0.866)));
     let n0 = vnoise(vec2<f32>(dot(pf, ca) * 0.3, dot(pf, vec2<f32>(-ca.y, ca.x)) * 2.5));
@@ -220,19 +266,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let n2 = vnoise(pf * 0.7 + 9.0);
     let needles = pow(max(n0, n1), 3.0) * (0.6 + 0.8 * n2);
     let grain = vnoise(c * 420.0) * 0.6 + vnoise(c * 900.0) * 0.4;
-    let front = g + (fbm(c * 22.0, 3) - 0.5) * 0.12;
-    let film = smoothstep(-0.02, 0.18, front) * (0.35 + 0.4 * needles + 0.25 * grain);
+    // Ferns carry a little film with them, so they are never stranded on clear glass.
+    let front = g + (fbm(c * 22.0, 3) - 0.5) * 0.12 + halo * 0.06;
+    let tone = 0.8 + 0.4 * ph.y;
+    let film = smoothstep(-0.02, 0.18, front) * (0.3 + 0.4 * needles + 0.2 * grain + 0.12 * seam) * tone;
     let mist = smoothstep(-0.22, -0.01, front) * (1.0 - smoothstep(-0.01, 0.06, front)) * (0.6 + 0.4 * grain);
 
     // Thickness drives scattering; edges of the frame are thickest.
-    let thick = clamp(film * (0.5 + 0.8 * clamp(g * 2.0, 0.0, 1.0)) + ferns * 0.8 + halo * 0.35 * ice_zone + mist * 0.3, 0.0, 1.0);
-    // Refraction: the needle field's own variation, standing in for the ice slopes (screen
-    // derivatives would come out in 2x2 blocks).
-    let slope = (vec2<f32>(n0 - n1, n2 - 0.5 * (n0 + n1)) * film + vec2<f32>(halo - ferns) * 0.3) * thick;
+    let thick = clamp(film * (0.5 + 0.8 * clamp(g * 2.0, 0.0, 1.0)) + ferns * 0.8 + halo * 0.35 * reach + mist * 0.3, 0.0, 1.0);
+    // Refraction: each plate is tilted a little, and the needle field and fern relief bend
+    // it further (screen derivatives would come out in 2x2 blocks).
+    let slope = ((vec2<f32>(n0 - n1, n2 - 0.5 * (n0 + n1)) * 0.6 + tilt) * film + vec2<f32>(halo - ferns) * 0.3) * thick;
 
     let texel = 1.0 / post.size;
     let radius = params.blur * (0.25 + 1.1 * thick) * step(0.02, thick);
-    let rot = hash21(in.pos.xy) * 6.28318;
+    // Interleaved gradient noise rotates the taps: much less grain than a white hash.
+    let rot = fract(52.9829189 * fract(dot(in.pos.xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.28318;
     var behind = vec3<f32>(0.0);
     // Clear glass needs one tap, not twenty.
     let taps = select(1, 20, radius > 0.0);
@@ -244,20 +293,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     behind /= f32(taps);
 
     // Ice: dims what's behind, lifted toward milky blue-white by light scattered from the
-    // scene (wide average) and the room.
+    // scene and the room.
     let lum = dot(behind, vec3<f32>(0.2126, 0.7152, 0.0722));
     let ice_white = vec3<f32>(0.78, 0.86, 0.96);
     var col = behind * (1.0 - 0.6 * thick);
     let dense = 0.6 + 0.9 * clamp(g * 2.5, 0.0, 1.0);
     col += ice_white * (0.08 + 0.55 * lum) * (film * dense + mist * 0.35);
-    col += ice_white * (0.12 + 0.6 * lum) * halo * 0.4 * ice_zone;
-    col += vec3<f32>(0.88, 0.94, 1.0) * (0.5 + 0.7 * lum) * ferns;
+    col += ice_white * (0.12 + 0.6 * lum) * halo * 0.45 * reach;
+    col += vec3<f32>(0.86, 0.93, 1.0) * (0.55 + 0.7 * lum) * ferns;
+    // Facets: a plate tilted toward the light flashes softly as the view shifts.
+    let facet = normalize(vec3<f32>(tilt, 1.0));
+    let hv = normalize(vec3<f32>(-0.35, -0.5, 1.0));
+    let flash = pow(max(dot(facet, hv), 0.0), 300.0) * (0.6 + 0.4 * sin(post.time * (0.4 + ph.y) + ph.x * 30.0));
+    col += ice_white * flash * film * dense * (0.04 + 0.3 * lum) * params.sparkle;
 
-    // Glints: single-pixel facets on the ice catch the light and twinkle.
+    // Glints: single-pixel facets on the ice catch the light and twinkle, mostly on fern
+    // ridges, plate seams and needles.
     let hf = hash21(floor(in.pos.xy));
     let rate = 0.7 + 2.5 * hash21(floor(in.pos.xy) + 3.3);
     let twinkle = pow(max(sin(post.time * rate + hf * 400.0), 0.0), 6.0);
-    let where_ice = clamp(ferns * 1.5 + film * needles * dense, 0.0, 1.0);
+    let where_ice = clamp(ferns * 1.5 + film * (needles + seam) * dense, 0.0, 1.0);
     let glint = step(0.996, hf) * where_ice * twinkle;
     let prism = 0.75 + 0.25 * cos(6.28318 * (fract(hf * 37.0) + vec3<f32>(0.0, 0.33, 0.67)));
     col += prism * glint * params.sparkle * 3.0;

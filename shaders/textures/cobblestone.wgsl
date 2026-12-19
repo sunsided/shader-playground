@@ -1,12 +1,14 @@
-// Cobblestones: rows of granite setts laid in packed sand and dirt. Row heights and stone
-// lengths vary, and a slow domain warp keeps the joints from running ruler-straight. Each
-// sett is a rounded box with a noisy, chipped outline whose face domes up into a crown;
-// stones sit at their own height and tilt and pick a tone from a small palette of greys,
-// basalt and warm sandstone, a few odd ones out. Traffic polishes the crowns lighter and
-// glossier while grit, sand and moss fill the joints. One height field drives the normal
-// (finite differences), joint occlusion and where water collects: with wetness the stones
-// darken and turn glossy, and puddles fill the joints and low spots with flat water that
-// mirrors the sky. Detail fades with the pixel footprint.
+// Cobblestones: rows of granite setts bedded in packed sand and dirt. Row heights, stone
+// lengths and each row's bond phase vary, stones sit a few degrees askew, and a slow
+// domain warp keeps the joints from running ruler-straight. Each sett is a rounded box
+// whose height rises from below the joint fill through a quarter-round shoulder into a
+// dome (1 - r^2), with its own height and tilt; bites are chipped out of the arrises.
+// Tones come from a continuous palette of greys and warm sandstone; about 5 % are odd ones
+// out (sunken, split, or a replacement stone of another colour). The one height field
+// drives the normal (finite differences), occlusion and grime grading into the joints,
+// roughness (traffic-polished crowns, rough joints) and where water stands: with wetness
+// the stones darken and turn glossy, and puddles fill the joints and low spots with flat
+// water that mirrors the sky. Detail fades with the pixel footprint.
 // params: x = stones across, y = rounding, z = moss, w = wetness.
 
 // Integer PCG hash on the float's bits, and value noise and fbm on it.
@@ -105,6 +107,8 @@ struct Sett {
     d: f32,
     // How far up the dome: 0 at the edge, 1 on the crown.
     crown: f32,
+    // Stone height above the joint fill (negative where the fill buries it).
+    above: f32,
     id: vec2<f32>,
 };
 
@@ -114,43 +118,58 @@ fn pavement(q0: vec2<f32>, rounding: f32, fw: f32) -> Sett {
     let warp = vec2<f32>(noise3(vec3<f32>(q0 * 0.35, 1.0)), noise3(vec3<f32>(q0 * 0.35, 9.0))) - 0.5;
     let q = q0 + warp * 0.35;
 
-    // Rows of slightly varied height, then stones of varied length along each row.
-    let row = split(q.y, 11.0, 0.25);
+    // Rows of varied height; each row breaks bond at its own phase and lays stones of its
+    // own length, each stone varied again.
+    let row = split(q.y, 11.0, 0.4);
     let rs = hash3(vec3<f32>(row.x, 5.0, 2.0));
-    let len = 1.25 + 0.3 * rs.x;
-    let col = split(q.x / len + rs.y * 7.0, row.x + 31.0, 0.45);
+    let len = 1.0 + 0.6 * rs.x;
+    let col = split(q.x / len + rs.y * 7.0, row.x + 31.0, 0.6);
     let id = vec2<f32>(col.x, row.x);
     let s = hash3(vec3<f32>(id, 13.0));
+    let o = hash3(vec3<f32>(id, 29.0));
     let centre = vec2<f32>((col.y + col.z) * 0.5 * len - rs.y * 7.0 * len, (row.y + row.z) * 0.5);
     let half = vec2<f32>((col.z - col.y) * 0.5 * len, (row.z - row.y) * 0.5);
     // Each sett is laid a few degrees off square.
-    let ang = (s.x - 0.5) * 0.14;
+    let ang = (s.x - 0.5) * 0.16;
     let local = mat2x2<f32>(cos(ang), sin(ang), -sin(ang), cos(ang)) * (q - centre);
 
-    // The outline: rounded box, shrunk by the joint, with a lumpy, chipped edge.
+    // The outline: rounded box, shrunk by the joint, with a lumpy edge.
     let joint = 0.07 + 0.04 * s.x;
+    let inner = max(half - joint, vec2<f32>(0.05));
     let rad = mix(0.05, 0.4, rounding) * min(half.x, half.y);
     // A box whose two slabs meet in a smooth max: corners round off outside and the dome
     // inside has no diagonal creases, and outline and dome share the same field.
-    let qb = abs(local) - max(half - joint, vec2<f32>(0.05));
+    let qb = abs(local) - inner;
     let hk = clamp(0.5 + 0.5 * (qb.x - qb.y) / rad, 0.0, 1.0);
     let d_box = mix(qb.y, qb.x, hk) + rad * hk * (1.0 - hk);
-    let d_noise = 0.1 * (noise3(vec3<f32>(q * 2.1, s.y * 40.0)) - 0.5) + 0.025 * fbm_aa(q * 9.0, s.z * 40.0, fw * 9.0, 2);
+    let d_noise = 0.08 * (noise3(vec3<f32>(q * 2.1, s.y * 40.0)) - 0.5) + 0.02 * fbm_aa(q * 9.0, s.z * 40.0, fw * 9.0, 2);
     let d = d_box + d_noise;
 
-    // The dome: steeper sides when rounded, then a crown with its own tilt and height.
+    // Height: a quarter-round shoulder rising out of the bedding sand into a dome (1 - r^2
+    // from the centre), with the stone's own height and tilt. The foot starts below the
+    // fill, so the fill buries it and no step (no outline) is left at the joint.
     let inside = max(-d, 0.0);
-    let dome_w = mix(0.1, 0.55, rounding);
+    let dome_w = mix(0.08, 0.3, rounding);
     let x = clamp(inside / dome_w, 0.0, 1.0);
-    let crown = smoothstep(0.2, 1.0, x);
-    // A quarter-circle shoulder: steep at the joint, rolling smoothly into the crown.
-    let profile = mix(x * (2.0 - x), sqrt(1.0 - (1.0 - x) * (1.0 - x)), 0.35);
-    let pillow = 1.0 - 0.35 * rounding * dot(local / half, local / half) * 0.5;
-    let tilt = dot(local, (s.yz - 0.5) * 0.06);
-    let top = 0.1 + 0.06 * s.x;
-    var stone_h = top * profile * pillow + tilt * crown;
+    let shoulder = sqrt(1.0 - (1.0 - x) * (1.0 - x));
+    let rn = local / inner;
+    let dome = max(1.0 - 0.5 * dot(rn, rn), 0.0);
+    let top = 0.1 + 0.08 * s.z;
+    let base = -0.06;
+    var stone_h = base + (top - base) * shoulder * mix(1.0, dome, 0.25 + 0.6 * rounding);
+    stone_h += dot(local, (s.yz - 0.5) * 0.1) * x;
+    // Outliers: a few setts sank, a few split across.
+    stone_h -= 0.07 * step(o.x, 0.05) * x;
+    let crack_dir = vec2<f32>(cos(o.y * 6.28), sin(o.y * 6.28));
+    let crack_d = abs(dot(local, crack_dir) + (o.z - 0.5) * 0.3 + 0.03 * (noise3(vec3<f32>(q * 6.0, 7.0)) - 0.5));
+    let cracked = step(0.05, o.x) * step(o.x, 0.1);
+    stone_h -= 0.05 * cracked * (1.0 - smoothstep(0.0, 0.035 + fw * 0.5, crack_d));
+    let crown = x * smoothstep(0.3, 0.9, dome);
     // Worn face: crowns smooth, edges pitted.
-    stone_h += (0.006 + 0.012 * (1.0 - crown)) * fbm_aa(q * 12.0, s.x * 30.0, fw * 12.0, 4);
+    stone_h += (0.005 + 0.012 * (1.0 - crown)) * fbm_aa(q * 12.0, s.x * 30.0, fw * 12.0, 4);
+    // Chipped arrises: bites taken out of the shoulder, never the crown.
+    let chip = smoothstep(0.55, 0.72, noise3(vec3<f32>(q * 5.0, s.y * 17.0)) * 0.7 + noise3(vec3<f32>(q * 13.0, s.z * 17.0)) * 0.3);
+    stone_h -= 0.05 * chip * (1.0 - smoothstep(0.0, 0.18, inside));
     // Small spalls and pits, kept off the polished crown.
     let pit = noise3(vec3<f32>(mat2x2<f32>(0.8, 0.6, -0.6, 0.8) * q * 16.0, s.y * 20.0)) * 0.6 + noise3(vec3<f32>(q * 29.0, s.z * 20.0)) * 0.4;
     stone_h -= 0.006 * smoothstep(0.66, 0.8, pit) * (1.0 - 0.7 * crown) * (1.0 - smoothstep(0.25, 0.5, fw * 19.0));
@@ -159,12 +178,12 @@ fn pavement(q0: vec2<f32>, rounding: f32, fw: f32) -> Sett {
     let joint_h = -0.03 + 0.03 * fbm_aa(q * 5.0, 3.0, fw * 5.0, 3)
         + 0.01 * fbm_aa(q * 24.0, 4.0, fw * 24.0, 2);
     // Stones stand on the joint fill; d > 0 is outside the outline.
-    let k = 0.02;
+    let k = 0.03;
     let hs = select(joint_h - 1.0, stone_h, d < 0.0);
     let hmax = max(hs, joint_h);
     let hmin = min(hs, joint_h);
     let h = hmax + k * 0.25 * pow(max(k - (hmax - hmin), 0.0) / k, 2.0);
-    return Sett(h, d, crown, id);
+    return Sett(h, d, crown, hs - joint_h, id);
 }
 
 // A bright sky with the sun, for reflections in wet stone and puddles.
@@ -212,15 +231,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let slope = vec2<f32>(hx - c.h, hy - c.h) / e;
     let n_stone = bump_normal(n_geo, in.world, in.uv, slope);
     let s = hash3(vec3<f32>(c.id, 13.0));
-    let stone = 1.0 - smoothstep(-fw, fw, c.d);
+    let o = hash3(vec3<f32>(c.id, 29.0));
+    let stone = smoothstep(0.0, 0.006 + 0.02 * fw, c.above);
 
-    // Per-stone tone: grey granite, blue-grey, warm sandstone, pink granite; rare basalt.
-    var tone = vec3<f32>(0.2, 0.195, 0.19);
-    tone = select(tone, vec3<f32>(0.14, 0.142, 0.148), s.y > 0.45);
-    tone = select(tone, vec3<f32>(0.25, 0.2, 0.15), s.y > 0.72);
-    tone = select(tone, vec3<f32>(0.24, 0.2, 0.185), s.y > 0.86);
-    tone = select(tone, vec3<f32>(0.06, 0.06, 0.065), s.y > 0.96);
-    tone *= 0.85 + 0.3 * s.z;
+    // Per-stone tone from a continuous palette: grey granite to blue-grey basalt-ish, some
+    // warm sandstone; a few replacement stones of another quarry (pink granite, pale
+    // limestone, near-black basalt) stand out.
+    var tone = mix(vec3<f32>(0.21, 0.205, 0.195), vec3<f32>(0.13, 0.135, 0.145), s.y);
+    tone = mix(tone, vec3<f32>(0.26, 0.21, 0.155), smoothstep(0.65, 1.0, o.z) * 0.8);
+    tone *= 0.8 + 0.4 * s.z;
+    tone = select(tone, vec3<f32>(0.3, 0.19, 0.15), o.y > 0.97);
+    tone = select(tone, vec3<f32>(0.4, 0.38, 0.34), o.y < 0.03);
+    tone = select(tone, vec3<f32>(0.065, 0.065, 0.07), o.x > 0.97);
     // Low-frequency mottling inside the stone and fine granite speckle, faded with distance.
     tone *= 1.0 + 0.25 * fbm_aa(q * 3.0, s.x * 17.0, fw * 3.0, 3);
     let speck_fade = 1.0 - smoothstep(0.25, 0.5, fw * 30.0);
@@ -228,10 +250,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let speck = noise3(vec3<f32>(qr * 30.0, s.x * 9.0)) * 0.6 + noise3(vec3<f32>(q * 47.0, s.x * 9.0 + 3.0)) * 0.4;
     tone = mix(tone, tone * 1.5, smoothstep(0.7, 0.8, speck) * speck_fade * 0.4);
     tone = mix(tone, tone * 0.45, smoothstep(0.3, 0.2, speck) * speck_fade * 0.4);
-    // Crowns polished lighter by traffic; dirt rubbed into the stone's foot.
-    tone *= 1.0 + 0.1 * c.crown;
-    // Dirt rubbed into the stone's foot, a narrow band along the joint.
-    tone *= mix(0.78, 1.0, smoothstep(0.0, 0.07, -c.d));
+    // Crowns polished lighter by traffic; grime grades down the shoulder into the joint.
+    tone *= 1.0 + 0.12 * c.crown;
+    tone *= mix(0.6, 1.0, smoothstep(0.0, 0.08, c.above));
 
     // Joint fill: sand and dirt with lighter grit.
     let fill_n = fbm3(vec3<f32>(q * 1.7, 6.0));
@@ -240,9 +261,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     var albedo = mix(fill, tone, stone);
 
-    // Joint occlusion: the fill sits in the shade of the stones beside it.
-    let joint_depth = clamp(-c.h * 25.0, 0.0, 1.0);
-    let ao = mix(1.0, 0.45, (1.0 - stone) * (1.0 - smoothstep(0.0, 0.25, c.d)) * 0.8 + 0.2 * joint_depth);
+    // Occlusion from the height: the fill sits in the shade of the stone shoulders beside it,
+    // deepest right at their foot.
+    let ao = mix(0.5, 1.0, smoothstep(-0.04, 0.06, c.h)) * mix(0.75, 1.0, smoothstep(0.0, 0.2, c.d));
 
     // Moss creeps out of the joints over the stone feet, patchy across the pavement.
     let moss_patch = fbm3(vec3<f32>(q * 0.6, 21.0));
@@ -261,7 +282,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let puddle = smoothstep(0.0, 0.01 + fw * 0.05, level - c.h) * step(0.05, wetness);
 
     // Roughness: crowns polished, edges and fill rough, moss velvet, water glassy.
-    var r = mix(0.88, 0.5, smoothstep(0.0, 1.0, c.crown) * stone) + 0.08 * (s.x - 0.5);
+    var r = mix(0.9, 0.42, smoothstep(0.02, 0.13, c.h) * stone) + 0.1 * (s.x - 0.5);
+    r += 0.12 * fbm_aa(q * 4.0, 12.0, fw * 4.0, 2);
     r = mix(r, 0.95, 1.0 - stone);
     r = mix(r, 1.0, moss);
     r = mix(r, mix(r * 0.45, 0.12, wetness), damp);

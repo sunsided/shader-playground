@@ -2,9 +2,11 @@
 // course), laid out in uv. Each brick is its own firing: orange to red to purple-brown, a
 // few dark glassy clinkers, ends flashed darker, mottled within; lengths, seat and tilt vary
 // a little. Arrises are bevelled and ragged, edges chipped back to paler clay, faces sanded
-// with wire-cut drag lines and pits. Mortar is recessed, unevenly eroded and sandy. One
-// height field drives the normal (finite differences), joint AO and cavity grime; salt
-// bloom wicks out of the joints low on the wall and soot streaks run down it. On the cube
+// with wire-cut drag lines and pores (their number per brick varies, many small, few large).
+// Mortar is grey-beige lime and sand, struck concave so its lip under each brick catches the
+// light, recessed and unevenly eroded. One height field drives the normal (finite
+// differences), AO and cavity grime; salt bloom crusts the joints and the brick just below
+// them low on the wall, and grime washes out of the bed joints down the bricks. On the cube
 // the courses run on around the corners (whole bricks per face, the corner brick shared),
 // alternating which face shows the long side. Fine detail fades with the pixel footprint.
 // params: x = rows (courses up the face), y = mortar (joint width and recess), z = variation, w = wear.
@@ -173,15 +175,23 @@ fn wall(q: vec2<f32>, bw: f32, face_col: f32, wrap: f32, joint: f32, recess: f32
     // Sand-faced texture plus wire-cut drag lines along the brick on some bricks.
     let sand = (noise3(np * vec3<f32>(22.0, 22.0, 1.0)) - 0.5) * 0.012 * micro_fade;
     let drag = (noise3(vec3<f32>(q.x * 1.2, q.y * 26.0, seed.z * 40.0)) - 0.5) * 0.012 * step(0.5, seed.y) * micro_fade;
-    o.pit = smoothstep(0.8, 0.86, noise3(np * vec3<f32>(13.0, 13.0, 1.0) + 3.0)) * micro_fade * step(0.55, fract(seed.z * 3.1));
+    // Pores: how many differs per brick; many small ones and a few large ones.
+    // Pore domain turned off the brick axes, so the noise lattice never lines up with them.
+    let porous = fract(seed.z * 3.1);
+    let pq = vec3<f32>(q.x * 0.8 + q.y * 0.6, q.y * 0.8 - q.x * 0.6, seed.x * 31.0);
+    let big_pit = smoothstep(0.93 - 0.12 * porous, 0.96 - 0.12 * porous, noise3(pq * vec3<f32>(11.0, 11.0, 1.0) + 3.0));
+    let small_pit = smoothstep(0.92 - 0.2 * porous, 0.95 - 0.2 * porous, noise3(pq * vec3<f32>(34.0, 34.0, 1.0) + 5.0)) * 0.6;
+    o.pit = max(big_pit, small_pit * (1.0 - smoothstep(0.008, 0.02, fw))) * micro_fade;
     // Inside a chip the broken clay is rough and lower.
     let broken = o.chip * (noise3(np * vec3<f32>(14.0, 14.0, 1.0)) - 0.5) * 0.04 * micro_fade;
     let h_brick = tilt + sand + drag - o.pit * 0.03 + broken;
 
-    // Mortar: sunk, eroded unevenly, sandy.
+    // Mortar: struck concave (deepest mid-joint, rising to meet each brick, so the lip
+    // under a brick catches the light), eroded unevenly, sandy.
     let erosion = noise3(vec3<f32>(q * 1.7, 5.0));
-    let grains = (noise3(vec3<f32>(q * 40.0, 9.0)) - 0.5) * 0.008 * micro_fade;
-    let h_mortar = -recess * (0.6 + 0.8 * erosion) + grains;
+    let grains = (noise3(vec3<f32>(q * 40.0, 9.0)) - 0.5) * 0.01 * micro_fade;
+    let mid = saturate(max(d, 0.0) / max(joint * 0.5, 1e-3));
+    let h_mortar = -recess * (0.6 + 0.8 * erosion) * (0.45 + 0.55 * sqrt(mid)) + grains;
     o.h = mix(h_mortar, h_brick, o.face);
     return o;
 }
@@ -240,37 +250,44 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let mottle = noise3(vec3<f32>(q * vec2<f32>(1.4, 2.0), s.y * 20.0));
     brick *= 0.88 + 0.24 * mottle;
     let micro_fade = 1.0 - smoothstep(0.02, 0.06, fw);
-    let speck = smoothstep(0.78, 0.86, noise3(vec3<f32>(q * 28.0, s.x * 9.0))) * micro_fade;
-    brick = mix(brick, brick * vec3<f32>(0.45, 0.4, 0.4), speck);
-    brick = mix(brick, brick * 0.7, w.pit);
+    // Pores read dark brown; the AO below does the rest.
+    brick = mix(brick, brick * vec3<f32>(0.62, 0.52, 0.46), w.pit);
     // Chips show paler, unfired-looking clay.
     brick = mix(brick, brick * vec3<f32>(1.25, 1.3, 1.3) + vec3<f32>(0.03, 0.02, 0.01), w.chip * (1.0 - clinker));
 
+    // Lime-sand mortar: grey-beige, patchy, with dark and pale sand grains.
     let mortar_n = noise3(vec3<f32>(q * 3.0, 2.0));
-    var mortar_col = vec3<f32>(0.36, 0.34, 0.3) * (0.82 + 0.3 * mortar_n);
+    var mortar_col = mix(vec3<f32>(0.4, 0.38, 0.33), vec3<f32>(0.5, 0.46, 0.39), mortar_n);
     let mg = noise3(vec3<f32>(q * 30.0, 4.0));
-    mortar_col *= mix(1.0, 0.8 + 0.4 * mg, micro_fade);
+    let sand_grain = smoothstep(0.25, 0.1, mg) * 0.35 - smoothstep(0.75, 0.9, mg) * 0.3;
+    mortar_col *= 1.0 - sand_grain * micro_fade;
     var albedo = mix(mortar_col, brick, w.face);
 
-    // Weathering in world space so it runs across corners: salt bloom wicking out of the
-    // joints, low on the wall; soot and grime washed down in streaks.
+    // Weathering, its extent in world space so it runs across corners. Salt bloom: crisp
+    // crusts on the mortar and just below each bed joint, low on the wall. Grime: washed
+    // out of the joints, starting at the bed joint above and fading down the brick.
     let wp = in.world;
-    let bloom_mask = smoothstep(0.58, 0.8, fbm3(wp * 2.2 + 3.0) + 0.12 - wp.y * 0.25) * wear;
-    let near_joint = 1.0 - smoothstep(0.0, 0.3, -w.d) * 0.8;
-    let bloom = bloom_mask * near_joint * smoothstep(0.3, 0.8, noise3(vec3<f32>(q * 5.0, 1.0)));
-    albedo = mix(albedo, vec3<f32>(0.62, 0.61, 0.57), saturate(bloom) * 0.75);
-    let streak = noise3(vec3<f32>(wp.x * 9.0 + wp.z * 9.0, wp.y * 0.7, 3.0)) * noise3(wp * 1.5 + 8.0);
-    let grime = smoothstep(0.25, 0.5, streak) * wear * (0.6 + 0.4 * saturate(wp.y + 0.5));
-    albedo *= 1.0 - 0.45 * grime;
+    let area = fbm3(wp * 2.2 + 3.0);
+    let bloom_mask = smoothstep(0.55, 0.75, area + 0.12 - wp.y * 0.25) * wear;
+    let below = w.local.y + w.half.y;
+    let joint_zone = max(1.0 - w.face, (1.0 - smoothstep(0.0, 0.12, below)) * smoothstep(0.0, -0.05, w.d + 0.08));
+    let crust = noise3(vec3<f32>(q * vec2<f32>(4.0, 7.0), 1.0)) + 0.4 * noise3(vec3<f32>(q * 16.0, 6.0));
+    let bloom = smoothstep(0.15 + bloom_mask * 0.6, 0.1 + bloom_mask * 0.6, crust);
+    let bloom_amt = bloom * saturate(bloom_mask * 4.0) * joint_zone;
+    albedo = mix(albedo, vec3<f32>(0.62, 0.61, 0.57), saturate(bloom_amt) * 0.7);
+    let run = noise3(vec3<f32>(q.x * 2.2 / bw, q.y * 0.15, 3.0));
+    let streak = smoothstep(0.55, 0.62, run) * exp(-below * 2.5) * w.face;
+    let grime = streak * wear * smoothstep(0.35, 0.6, area);
+    albedo *= 1.0 - 0.3 * grime;
 
     // Cavity: joints and pits sit in shadow and collect dirt.
     let cavity = saturate(-w.h / max(recess, 0.02));
-    let ao = mix(1.0, 0.3, cavity) * (1.0 - 0.4 * w.pit);
-    albedo *= mix(1.0, 0.8, cavity * wear);
+    let ao = mix(1.0, 0.45, cavity * cavity) * (1.0 - 0.45 * w.pit);
+    albedo *= mix(1.0, 0.85, cavity * wear);
 
     var rough = mix(0.97, 0.82 + 0.1 * s.y, w.face);
     rough = mix(rough, 0.42, clinker * w.face);
-    rough = mix(rough, 1.0, saturate(bloom));
+    rough = mix(rough, 1.0, saturate(bloom_amt));
     // Normal variance to roughness, so the fine bump never sparkles from afar.
     let kappa = length(fwidth(n));
     rough = sqrt(rough * rough + min(2.0 * kappa * kappa, 0.18));

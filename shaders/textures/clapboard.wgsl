@@ -2,10 +2,13 @@
 // cube's faces). Each board is a wedge, thin under the board above and thick at its butt,
 // so every butt edge faces down and throws a shadow line onto the board below; butt joints
 // are staggered course to course. Paint covers the boards but has weathered: it chalks
-// and fades, cracks along the grain and peels in flakes whose edges lift, exposing silver-
-// grey weathered wood with raised grain. Nail heads at each stud bleed rust streaks down
-// the wall, and grime and mildew collect in the shadow under each overlap. Height drives
-// the normal and cavity shading; paint and wood each have their own roughness.
+// and fades, cracks along the grain and peels in flakes; the film has thickness, so torn
+// edges step and some curl up. Underneath is silver-grey weathered wood with raised
+// latewood bands and fibres. Each board holds its paint differently (and now and then
+// one is a fresh replacement). Nail heads at each stud bleed rust streaks down the wall;
+// grime and mildew collect in the shadow under each overlap and dirty rain streaks run
+// off each butt edge. Height drives the normal and cavity shading; paint and wood each
+// have their own roughness.
 // params: x = boards (courses on the wall), y = weathering, z = paint coverage, w = hue.
 
 // Integer PCG hash on the float's bits, and value noise and fbm on it.
@@ -130,6 +133,8 @@ struct Siding {
     joint: f32,
     t: f32,
     board: f32,
+    /// Latewood band on the bare wood, 0..1.
+    grain: f32,
 };
 
 fn siding(p: vec2<f32>, weathering: f32, cover: f32, fw_m: f32, fade: f32) -> Siding {
@@ -147,22 +152,31 @@ fn siding(p: vec2<f32>, weathering: f32, cover: f32, fw_m: f32, fade: f32) -> Si
     let jdist = (1.0 - jd) * 0.5 * BOARD_LENGTH;
     let joint = 1.0 - smoothstep(0.004, 0.012 + fw_m, jdist);
     h -= joint * 0.02;
-    // Raised grain on bare wood.
-    let g = noise3(vec3<f32>(p.x * 0.8, p.y * 30.0 + noise3(vec3<f32>(p * vec2<f32>(0.3, 4.0), 3.0)) * 3.0, board));
-    let grain = pow(1.0 - abs(g * 2.0 - 1.0), 4.0) * fade;
+    // Raised grain on bare wood: latewood bands wandering along the board (the board's
+    // own ring field, flattened), plus fine fibres; weathering eats the soft earlywood.
+    let bh = hash3(vec3<f32>(board, 4.0, 1.0));
+    let warp = noise3(vec3<f32>(p * vec2<f32>(0.3, 4.0), 3.0 + board)) * 3.0 + noise3(vec3<f32>(p * vec2<f32>(1.1, 9.0), board)) * 0.6;
+    let rings = p.y * (14.0 + 10.0 * bh.x) + warp + p.x * (bh.y - 0.5) * 0.6;
+    let band = smoothstep(0.55, 0.9, fract(rings)) * (1.0 - smoothstep(0.92, 1.0, fract(rings)));
+    let fib = noise3(vec3<f32>(p.x * 2.5, p.y * 120.0, board * 1.7));
+    let grain = (band * 0.8 + fib * 0.35) * fade;
 
     // Paint: peels in flakes stretched along the grain, worst low on each board.
     let m = fbm3(vec3<f32>(p * vec2<f32>(0.5, 3.5), 1.0)) + (noise3(vec3<f32>(p * vec2<f32>(5.0, 22.0), 2.0)) - 0.5) * 0.22;
-    let th = mix(0.64, 0.24, cover) + weathering * 0.08 + (t - 0.5) * 0.08;
-    let fw = fw_m * 2.0 + 0.004;
+    // Each board weathers on its own: some hold their paint, some shed it.
+    let th = mix(0.64, 0.24, cover) + weathering * 0.08 + (t - 0.5) * 0.08 + (bh.z - 0.5) * 0.16;
+    let fw = fw_m + 0.0015;
     let paint = smoothstep(th - fw, th + fw, m);
-    let lift = (1.0 - smoothstep(0.0, 0.03 + fw, m - th)) * paint;
+    // Flake edges curl up, more on some flakes than others.
+    let curl = 0.3 + 1.4 * smoothstep(0.45, 0.8, noise3(vec3<f32>(p * vec2<f32>(1.5, 7.0), 7.0)));
+    let lift = (1.0 - smoothstep(0.0, 0.03 + fw, m - th)) * paint * curl;
     let under = (1.0 - smoothstep(0.0, 0.02 + fw, th - m)) * (1.0 - paint);
     // Alligator cracks in the paint, along the grain.
     let c = noise3(vec3<f32>(p.x * 1.6, p.y * 18.0, 4.0 + board));
     let crack = smoothstep(0.03, 0.01, abs(c - 0.5)) * paint * weathering * fade;
-    h += paint * 0.004 + lift * 0.006 - under * 0.002 + (1.0 - paint) * grain * 0.004 * (0.4 + weathering) - crack * 0.003;
-    return Siding(h, paint * (1.0 - crack * 0.8), lift, under, crack, joint, t, board);
+    // Paint film about half a millimetre thick, so its torn edge is a real step.
+    h += paint * 0.007 + lift * 0.008 - under * 0.002 + (1.0 - paint) * grain * 0.004 * (0.4 + weathering) - crack * 0.003;
+    return Siding(h, paint * (1.0 - crack * 0.8), lift, under, crack, joint, t, board, grain);
 }
 
 @fragment
@@ -180,24 +194,28 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let e = clamp(fp * 0.75, 0.002, 0.03);
     let hx = siding(p + vec2<f32>(e, 0.0), weathering, cover, fw_m, fade).h;
     let hy = siding(p + vec2<f32>(0.0, e), weathering, cover, fw_m, fade).h;
-    let slope = vec2<f32>(hx - s.h, hy - s.h) / e;
+    let slope0 = vec2<f32>(hx - s.h, hy - s.h) / e;
+    let slope = slope0 / sqrt(1.0 + dot(slope0, slope0) / 9.0);
     let n_geo = facing(in.normal, in.world);
     let n = bump_normal(n_geo, in.world, in.uv, slope);
 
     // Weathered wood: grey, darker in the grain, a little brown left on some boards.
     let bh = hash3(vec3<f32>(s.board, 4.0, 1.0));
-    let grain = noise3(vec3<f32>(p.x * 1.2, p.y * 40.0, s.board));
     var wood = mix(vec3<f32>(0.33, 0.315, 0.29), vec3<f32>(0.34, 0.24, 0.15), (1.0 - weathering) * 0.7 * bh.x);
-    wood *= (0.85 + 0.25 * bh.y) * (0.75 + 0.5 * grain * fade + 0.25 * (1.0 - fade));
+    // Grain: darker latewood bands and fibres; brown survives deep in the grain.
+    wood *= (0.85 + 0.25 * bh.y) * (1.12 - 0.4 * s.grain);
+    wood = mix(wood, wood * vec3<f32>(0.95, 0.8, 0.62), s.grain * 0.5);
     // Paint: faded and chalky with weather, a touch different board to board.
-    var paint = paint_colour(in.params.w) * (0.92 + 0.16 * bh.z);
-    let chalk = weathering * (0.25 + 0.35 * fbm3(vec3<f32>(p * vec2<f32>(0.3, 1.0), 9.0)));
+    // A replaced board now and then: fresh paint, no chalk.
+    let fresh = step(0.94, bh.x);
+    var paint = paint_colour(in.params.w) * (0.86 + 0.28 * bh.y);
+    let chalk = weathering * (0.15 + 0.3 * bh.z + 0.35 * fbm3(vec3<f32>(p * vec2<f32>(0.3, 1.0), 9.0))) * (1.0 - fresh);
     paint = mix(paint, vec3<f32>(0.55, 0.55, 0.53), chalk * 0.5);
     var albedo = mix(wood, paint, s.paint);
     // Flake edges: a pale lifted lip, and a dark gap under it on the wood side.
     albedo = mix(albedo, paint * 1.15 + 0.03, s.lift * 0.5);
     albedo *= 1.0 - 0.45 * s.under;
-    albedo = mix(albedo, vec3<f32>(0.05, 0.045, 0.04), s.crack * 0.7);
+    albedo *= 1.0 - 0.55 * s.crack;
 
     // Nails at each stud, low on each board, bleeding rust down the wall.
     let col_x = (floor(p.x / STUD) + 0.5) * STUD;
@@ -218,11 +236,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Grime and mildew in the shadow under each overlap; joints dark.
     let tuck = 1.0 - smoothstep(0.0, 0.18, s.t);
     let mildew = tuck * (0.4 + 0.6 * weathering) * (0.5 + 0.5 * noise3(vec3<f32>(p * vec2<f32>(3.0, 10.0), 5.0)));
-    albedo = mix(albedo, vec3<f32>(0.06, 0.065, 0.05), mildew * 0.6);
-    albedo *= 1.0 - 0.7 * s.joint;
+    albedo = mix(albedo, vec3<f32>(0.06, 0.065, 0.05), mildew * 0.5);
+    // Dirty rain runs off each butt edge and streaks the board below.
+    let drip = smoothstep(0.55, 0.8, noise3(vec3<f32>(p.x * 14.0, p.y * 0.7, 11.0))) * (1.0 - smoothstep(0.1, 0.4 + 0.5 * noise3(vec3<f32>(p.x * 6.0, 2.0, 3.0)), s.t));
+    albedo *= 1.0 - 0.3 * drip * weathering;
+    albedo *= 1.0 - 0.4 * s.joint;
 
-    // Shadow line under each butt edge, and the joint gaps.
-    let ao = mix(0.22, 1.0, smoothstep(0.0, 0.14, s.t)) * (1.0 - 0.5 * s.joint);
+    // Shadow line under each butt edge, and the joint gaps; never fully black.
+    let ao = mix(0.42, 1.0, smoothstep(0.0, 0.14, s.t)) * (1.0 - 0.3 * s.joint);
     let view = normalize(scene.eye_time.xyz - in.world);
     let l = scene.dir_direction.xyz;
     let sun = scene.dir_color.rgb * scene_dir_lit(in.world, n_geo);

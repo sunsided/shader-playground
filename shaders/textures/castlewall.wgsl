@@ -1,12 +1,13 @@
 // Castle wall: coursed ashlar of big weathered blocks. Courses vary in height and blocks in
 // length (irregularity also shifts and skews them); each block is a rounded box whose
-// arrises are chipped and worn round, with a pillowed face, faint diagonal tooling from the
-// mason's chisel and pits where the stone has eroded. Every block takes its own tone from
-// grey limestone, warm sandstone and darker grit, mottled inside. The lime mortar sits deep
-// in eroded joints. One height field drives the normal (finite differences), joint
-// occlusion and grime: rain streaks run down from each course joint, damp rises from the
-// wall foot with dark algae, and moss and lichen take hold in the joints and on the ledges.
-// Detail fades with the pixel footprint so the wall holds up from afar.
+// arrises are worn round and chipped (spalls step down from a sharp inner rim), with a
+// pillowed face, faint diagonal tooling from the mason's chisel and pits where the stone
+// has eroded. Every block takes its tone from a continuous grey-to-buff palette, a few dark
+// or pale outliers, mottled at two scales. The lime mortar sits deep in eroded joints. One
+// height field drives the normal (finite differences), joint occlusion and grime: some
+// blocks carry faint rain runs fading down from the joint above, block tops darken under
+// the course above, damp rises from the wall foot with dark algae, and moss and lichen
+// take hold in the joints and on the ledges. Detail fades with the pixel footprint.
 // params: x = rows, y = irregularity, z = weathering, w = moss.
 
 // Integer PCG hash on the float's bits, and value noise and fbm on it.
@@ -137,9 +138,7 @@ fn wall(q0: vec2<f32>, irr: f32, weather: f32, fw: f32) -> Block {
     let joint = 0.045 + 0.02 * s.y;
     let rad = mix(0.02, 0.12, weather) * (0.6 + 0.8 * s.z);
     var d = sd_round_box(local, half - joint, rad);
-    d += (0.015 + 0.05 * weather) * fbm_aa(q * 3.0, s.x * 50.0, fw * 3.0, 3);
-    let chip_n = noise3(vec3<f32>(q * 8.0, s.y * 50.0)) * 0.7 + noise3(vec3<f32>(q * 17.0, s.y * 50.0)) * 0.3;
-    d += (0.03 + 0.05 * weather) * smoothstep(0.6, 0.85, chip_n);
+    d += (0.008 + 0.02 * weather) * fbm_aa(q * 2.5, s.x * 50.0, fw * 2.5, 3);
 
     // Face: a soft shoulder into a pillowed face, with its own slight tilt.
     let inside = max(-d, 0.0);
@@ -148,6 +147,12 @@ fn wall(q0: vec2<f32>, irr: f32, weather: f32, fw: f32) -> Block {
     var face = 0.1 * sqrt(1.0 - (1.0 - x) * (1.0 - x));
     face -= 0.015 * dot(local / half, local / half);
     face += dot(local, (s.xz - 0.5) * 0.02);
+    // Chipped arrises: spalls broken off the edge band, a sharp inner rim stepping down
+    // to a rough, flatter scar. Off the face proper, so no pocks line up along the edges.
+    let chip_n = noise3(vec3<f32>(q * 2.2, s.y * 50.0)) * 0.75 + noise3(vec3<f32>(q * 9.0, s.y * 50.0)) * 0.25;
+    let chip_reach = (0.1 + 0.15 * weather) * smoothstep(0.55, 0.7, chip_n);
+    let chip = (1.0 - smoothstep(chip_reach * 0.7, chip_reach, inside)) * step(0.01, chip_reach);
+    face -= (0.02 + 0.04 * weather) * chip * (1.0 - x * 0.5);
     // Broad dents and the stone's grain.
     face += 0.07 * fbm_aa(q * 1.1, s.z * 70.0, fw * 1.1, 4);
     face += (0.008 + 0.02 * weather) * fbm_aa(q * 9.0, s.x * 30.0, fw * 9.0, 3);
@@ -214,19 +219,28 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let s = hash3(vec3<f32>(b.id, 13.0));
     let stone = 1.0 - smoothstep(-fw, fw, b.d);
 
-    // Per-block tone: grey limestone, warm sandstone, darker gritstone.
-    var tone = vec3<f32>(0.21, 0.2, 0.18);
-    tone = select(tone, vec3<f32>(0.25, 0.195, 0.135), s.y > 0.6);
-    tone = select(tone, vec3<f32>(0.14, 0.135, 0.125), s.y > 0.86);
-    tone *= 0.82 + 0.36 * s.z;
-    tone *= 1.0 + 0.45 * fbm_aa(q * 1.6, s.x * 21.0, fw * 1.6, 4);
+    // Per-block tone from a continuous palette (hash -> gradient): grey limestone through
+    // buff to a muted warm sandstone, value varied; a few outliers of dark gritstone or a
+    // pale replacement block.
+    let o = hash3(vec3<f32>(b.id, 31.0));
+    let warm = s.y * s.y;
+    var tone = mix(vec3<f32>(0.2, 0.198, 0.188), vec3<f32>(0.24, 0.205, 0.165), warm);
+    tone *= mix(vec3<f32>(0.97, 0.99, 1.03), vec3<f32>(1.03, 1.0, 0.97), o.z);
+    tone *= 0.8 + 0.4 * s.z;
+    tone = select(tone, vec3<f32>(0.13, 0.128, 0.122), o.x > 0.94);
+    tone = select(tone, vec3<f32>(0.32, 0.31, 0.29), o.x < 0.04);
+    // Mottling at three scales: broad stains, mid-scale clouding, fine grain below.
+    tone *= 1.0 + 0.3 * fbm_aa(q * 1.3, s.x * 21.0, fw * 1.3, 3);
+    tone *= 1.0 + 0.2 * fbm_aa(q * 5.0, s.z * 9.0, fw * 5.0, 3);
+    // Weathering darkens the top of each block under the course above.
+    tone *= 1.0 - 0.15 * weather * exp(-b.local.y * 5.0);
     // Darker grime settles in the hollows of the face.
     tone *= 1.0 - 0.35 * smoothstep(0.0, -0.06, b.h - 0.08);
     let grain_fade = 1.0 - smoothstep(0.25, 0.5, fw * 40.0);
     tone *= 1.0 + 0.12 * (noise3(vec3<f32>(q * 40.0, s.x)) - 0.5) * grain_fade;
     // Worn arrises catch the light; pits hold dirt.
     let arris = 1.0 - smoothstep(0.0, 0.08, -b.d);
-    tone *= 1.0 + 0.12 * arris * stone;
+    tone *= 1.0 + 0.03 * arris * stone;
 
     var mortar = vec3<f32>(0.34, 0.31, 0.26) * (0.7 + 0.6 * fbm3(vec3<f32>(q * 3.0, 8.0)));
     mortar *= 1.0 + 0.3 * fbm_aa(q * 20.0, 6.0, fw * 20.0, 2);
@@ -237,12 +251,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ao = mix(1.0, 0.55, depth) * mix(0.75, 1.0, smoothstep(0.0, 0.12, -b.d + 0.04));
     albedo *= mix(1.0, 0.75, clamp(-b.h * 25.0, 0.0, 1.0) * stone);
 
-    // Rain streaks: water runs off each joint and down the face below it (v grows down).
-    let streak_n = fbm3(vec3<f32>(q.x * 7.0, q.y * 0.45, 3.0));
-    let below_joint = exp(-b.local.y * 1.8);
-    let streak = smoothstep(0.4, 0.65, streak_n) * (0.5 + 0.5 * below_joint) * weather;
-    albedo *= 1.0 - 0.6 * streak;
-
+    // Rain streaks: on some blocks only, water runs off the joint above and down the face,
+    // in a few narrow runs that start at the top edge and fade downward. Low contrast.
+    let wet_block = step(0.55, o.y);
+    let run = smoothstep(0.55, 0.8, noise3(vec3<f32>(q.x * 9.0, b.id.y * 3.1, o.y * 20.0)) + 0.1 * noise3(vec3<f32>(q * 3.0, 5.0)));
+    let fade = exp(-b.local.y / (0.25 + 0.6 * o.z));
+    let streak = run * fade * wet_block * weather * stone;
+    albedo *= 1.0 - 0.1 * streak;
     // Rising damp: the wall foot is darker and greener, in a ragged tide line.
     let foot = clamp((0.35 - in.world.y) / 1.2, 0.0, 1.0);
     let tide = smoothstep(0.0, 0.15, foot + (fbm3(vec3<f32>(q * 0.9, 17.0)) - 0.5) * 0.4 - 0.15);

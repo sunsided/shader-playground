@@ -1,11 +1,13 @@
 // Lace curtain: sheer bobbin-style lace hanging in folds that sway in a breeze. The vertex
-// stage folds the mesh and rebuilds its normals. The fragment draws the lace as threads,
-// each a distance field with its own width: a fine tulle net; rosettes of petals filled
-// with cloth stitch (close concentric threads) and outlined by a heavier cord; a ring of
-// picots (tiny loops); leaves in the corners; a heading tape at the top and a scalloped,
-// corded border at the bottom, below which nothing is drawn. Threads are anti-aliased
-// and, once thinner than a pixel, fade by coverage instead of shimmering. Their round
-// profile bumps the normal; light from behind shines through warm.
+// stage folds the mesh, rebuilds its normals and hands the fold depth on. The fragment
+// draws the lace as threads, each a distance field with its own width: a fine hexagonal
+// tulle net; rosettes whose petals are filled with dense cloth stitch (a close woven
+// grid), split by open veins and outlined by a raised cord; a ring of picots (tiny
+// loops); leaves in half stitch in the corners; a heading tape at the top and a
+// scalloped, corded border at the bottom, below which nothing is drawn. Threads are
+// anti-aliased, and a net or weave finer than a pixel blends into its mean coverage
+// instead of shimmering. Thread profiles bump the normal; fold troughs are shaded; light
+// from behind scatters warm through the threads, strongest in the dense cloth.
 // Use `MaterialBlend::Transparent`; best on the pane.
 // params: x = wind, y = folds, z = motifs across, w = opacity.
 
@@ -94,7 +96,10 @@ fn vs_main(in: MeshVertexIn) -> VsOut {
     var moved = in;
     moved.pos = p + in.normal * d;
     moved.normal = normalize(in.normal - tangential);
-    return mesh_vertex(moved);
+    var out = mesh_vertex(moved);
+    // Fold depth along the rest normal, for trough shading (barycentrics are unused here).
+    out.data.x = d;
+    return out;
 }
 /// Thread coverage for distance `d` and half width `w` at `px` units per pixel: smooth
 /// edges, and thinner than a pixel fades by area. Returns (coverage, height).
@@ -109,6 +114,34 @@ fn add(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
     return max(a, b);
 }
 
+/// A regular thread pattern of period `1 / freq` cells: exact threads up close, blended
+/// into `mean` coverage once the period nears two pixels.
+fn fade_to_mean(exact: vec2<f32>, mean: f32, freq: f32, px: f32) -> vec2<f32> {
+    let k = smoothstep(0.25, 0.6, px * freq);
+    return mix(exact, vec2<f32>(mean, 0.4 * mean), k);
+}
+
+/// Hexagonal tulle: distance to the nearest edge of a honeycomb of `freq` cells per unit.
+fn hex_net(p0: vec2<f32>, freq: f32) -> f32 {
+    let p = p0 * freq;
+    let s = vec2<f32>(1.0, 1.7320508);
+    let a = p - s * floor(p / s) - s * 0.5;
+    let b = p - s * floor((p - s * 0.5) / s) - s;
+    let g = select(b, a, dot(a, a) < dot(b, b));
+    let g_abs = abs(g);
+    let hex = max(dot(g_abs, vec2<f32>(0.5, 0.8660254)), g_abs.x);
+    return (0.5 - hex) / freq;
+}
+
+/// Woven fill at `freq` threads per unit, threads `fill` of the period wide: (cover, h).
+fn weave(p: vec2<f32>, freq: f32, fill: f32, px: f32) -> vec2<f32> {
+    let w = fill * 0.5 / freq;
+    let a = thread(abs(fract(p.x * freq) - 0.5) / freq, w, px);
+    let b = thread(abs(fract(p.y * freq) - 0.5) / freq, w, px);
+    let mean = 1.0 - (1.0 - fill) * (1.0 - fill);
+    return fade_to_mean(max(a, b), mean, freq, px);
+}
+
 // The lace at `p` (motif cells), with `px` cell units per pixel: (coverage, height).
 fn lace(p: vec2<f32>, px: f32) -> vec2<f32> {
     // Half-drop repeat: every other row shifts half a cell.
@@ -118,30 +151,24 @@ fn lace(p: vec2<f32>, px: f32) -> vec2<f32> {
     let r = length(c);
     let a = atan2(c.y, c.x);
 
-    // Tulle: three families of threads at 60 degrees make a kagome net.
-    let density = 14.0;
-    var net = 1e3;
-    for (var k = 0; k < 3; k++) {
-        let ang = f32(k) * 1.0472;
-        let t = dot(p, vec2<f32>(cos(ang), sin(ang))) * density;
-        net = min(net, abs(fract(t) - 0.5) / density);
-    }
-    var lace = thread(net, 0.0035, px) * vec2<f32>(0.8, 0.5);
+    // Tulle: a fine honeycomb of thin threads.
+    let net_freq = 70.0;
+    let net_w = 0.06 / net_freq;
+    let net_mean = 1.0 - pow(1.0 - 2.0 * net_w * net_freq / 0.866, 2.0);
+    var lace = fade_to_mean(thread(hex_net(p, net_freq), net_w, px), net_mean, net_freq, px) * vec2<f32>(0.85, 0.4);
 
-    // Petals: six lobes; filled with concentric cloth-stitch threads, outlined by a cord.
+    // Petals: six lobes of dense cloth stitch, split by open veins, outlined by a cord.
     let lobes = 0.12 + 0.14 * pow(abs(cos(a * 3.0)), 0.7);
-    let in_petal = step(0.055, r) * step(r, lobes);
-    let stitch = abs(fract(r * 90.0) - 0.5) / 90.0;
-    lace = add(lace, thread(stitch, 0.0035, px) * in_petal);
-    let outline = abs(r - lobes) * 0.8;
-    lace = add(lace, thread(outline, 0.009, px));
-    // Veins down the middle of each petal.
-    let vein_a = abs(fract(a / 1.0472 + 0.5) - 0.5) * 1.0472 * r;
-    lace = add(lace, thread(vein_a, 0.004, px) * step(0.06, r) * step(r, lobes - 0.02));
+    let cloth = weave(c * mat2x2<f32>(0.7071, -0.7071, 0.7071, 0.7071), 90.0, 0.6, px) * vec2<f32>(1.0, 0.55);
+    let vein = abs(fract(a / 1.0472 + 0.5) - 0.5) * 1.0472 * r;
+    let open_vein = smoothstep(0.004, 0.004 + px, vein);
+    let petal = (1.0 - smoothstep(lobes - px, lobes, r)) * smoothstep(0.05, 0.05 + px, r);
+    lace = add(lace, cloth * petal * open_vein);
+    lace = add(lace, thread(abs(r - lobes), 0.012, px));
 
-    // Heart: a corded ring around a small filled disc.
+    // Heart: a corded ring around a disc of cloth stitch.
     lace = add(lace, thread(abs(r - 0.045), 0.007, px));
-    lace = add(lace, thread(abs(fract(r * 160.0) - 0.5) / 160.0, 0.003, px) * step(r, 0.04));
+    lace = add(lace, cloth * (1.0 - smoothstep(0.038 - px, 0.038, r)));
 
     // Outer ring with picots.
     lace = add(lace, thread(abs(r - 0.33), 0.006, px));
@@ -150,14 +177,13 @@ fn lace(p: vec2<f32>, px: f32) -> vec2<f32> {
     let picot = abs(length(c - 0.355 * vec2<f32>(cos(pa), sin(pa))) - 0.012);
     lace = add(lace, thread(picot, 0.0035, px));
 
-    // Leaves in the corners: ellipses with a midrib and slanted stitches.
+    // Leaves in the corners: half stitch (a looser weave), an open midrib, a cord outline.
     let corner = abs(c) - vec2<f32>(0.5);
     let lc = vec2<f32>(corner.x + corner.y, corner.x - corner.y) * 0.7071;
     let leaf = length(lc * vec2<f32>(1.0, 2.6)) - 0.13;
-    let in_leaf = step(leaf, 0.0);
+    let in_leaf = (1.0 - smoothstep(-px, 0.0, leaf)) * smoothstep(0.004, 0.004 + px, abs(lc.y));
+    lace = add(lace, weave(lc, 70.0, 0.4, px) * vec2<f32>(0.9, 0.45) * in_leaf);
     lace = add(lace, thread(abs(leaf) * 0.6, 0.006, px));
-    lace = add(lace, thread(abs(lc.y), 0.003, px) * in_leaf);
-    lace = add(lace, thread(abs(fract((lc.x + abs(lc.y)) * 60.0) - 0.5) / 60.0, 0.003, px) * in_leaf);
     return lace;
 }
 
@@ -193,11 +219,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let n = bump_normal(n_geo, in.world, in.uv, clamp(grad * 0.003 / motifs, vec2<f32>(-2.0), vec2<f32>(2.0)));
     let view = normalize(scene.eye_time.xyz - in.world);
     let light_dir = scene.dir_direction.xyz;
-    let thread_col = vec3<f32>(0.93, 0.91, 0.86);
-    let front = scene_light(in.world, n) * (0.7 + 0.3 * l.y);
-    // Light from behind scatters through the threads, warm.
-    let through = (pow(max(dot(-view, light_dir), 0.0), 4.0) * 1.2 + max(dot(-n_geo, light_dir), 0.0) * 0.5) * vec3<f32>(1.0, 0.88, 0.7);
-    let sheen = pow(1.0 - abs(dot(n, view)), 4.0) * 0.3;
+    let thread_col = vec3<f32>(0.86, 0.84, 0.79);
+
+    // Fold troughs (away from the eye) sit in the shade of the neighbouring crests.
+    let depth = in.data.x * sign(dot(n_geo, in.normal));
+    let trough = mix(0.62, 1.0, smoothstep(-0.12, 0.08, depth));
+    let front = scene_light(in.world, n) * (0.75 + 0.25 * l.y) * trough;
+    // Light from behind scatters through the threads, warm; dense cloth glows most.
+    let back = pow(max(dot(-view, light_dir), 0.0), 3.0) * 1.1 + max(dot(-n_geo, light_dir), 0.0) * 0.45;
+    let through = back * (0.45 + 0.55 * l.x) * mix(0.8, 1.0, trough) * vec3<f32>(1.0, 0.86, 0.68) * scene.dir_color.rgb;
+    let sheen = pow(1.0 - abs(dot(n, view)), 4.0) * 0.2 * trough;
     let col = thread_col * (front + through) + vec3<f32>(sheen);
 
     // Grazing angles look denser: more threads overlap along the line of sight.

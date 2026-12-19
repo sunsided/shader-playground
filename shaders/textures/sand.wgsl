@@ -1,12 +1,15 @@
 // Sand: aeolian ripples on dune swells. Crests run across the wind, wave and fork into
 // Y-junctions (pairs of phase dislocations), with the physical asymmetric profile: a long
-// gentle windward slope and a short steep lee. Ripple height varies in patches; the
-// ripples fade where they would be finer than a few pixels. Heights are planar in world
-// space with a sharp triplanar blend (one plane per cube face) and turn into the normal by
-// surface gradient. Grains tilt the normal finely and speckle the colour, fading out under
-// the pixel. Shading follows Journey: a wrapped sun term, a rim at grazing angles, a broad
-// glossy sheen on sun-facing slopes, and sparse glints: single grains that flash as tiny
-// mirrors, each never smaller than a pixel, fading into the sheen from afar.
+// gentle windward slope steepening into a sharp crest and a short steep lee. Ripple
+// height varies in patches; the ripples fade where they would be finer than a few pixels.
+// Heights are planar in world space with a sharp triplanar blend (one plane per cube face)
+// and turn into the normal by surface gradient. Grains tilt the normal finely and speckle
+// the colour, fading out under the pixel; grain clumps carry the texture further out.
+// Crests are paler and warmer, troughs darker and cooler. Shading follows Journey: a
+// wrapped sun term, a rim at grazing angles, a broad glossy sheen on sun-facing slopes, a
+// grazing sheen along the crests, and sparse glints: single grains that flash as tiny
+// mirrors, never smaller than a pixel, their cells growing in octaves with distance so
+// they stay as dense in world space.
 // params: x = ripples (across the pane), y = wind direction (angle), z = grain, w = sparkle.
 
 // Integer PCG hash on the float's bits, and value noise and fbm on it.
@@ -125,13 +128,14 @@ fn sand_height(c: vec2<f32>, lam: f32, wd: vec2<f32>, fade: f32) -> vec2<f32> {
     }
 
     let x = fract(s);
-    let stoss = 0.72;
-    var h = select((1.0 - x) / (1.0 - stoss), x / stoss, x < stoss);
-    h = h * h * (3.0 - 2.0 * h);
+    // Windward slope steepens into a sharp crest; the lee drops off it and flattens out.
+    let stoss = 0.78;
+    let lee = (1.0 - x) / (1.0 - stoss);
+    let h = select(lee * lee, pow(x / stoss, 1.6), x < stoss);
     let amp = 0.45 + 0.9 * noise3(vec3<f32>(c * 0.9, 5.0));
     let ripple = mix(0.5, h, core) * amp * lam / 8.0 * fade;
     // Dunes: broad swells with sharper ridges.
-    let dune = (1.0 - abs(noise3(vec3<f32>(c * 0.45, 7.0)) * 2.0 - 1.0)) * 0.08 + noise3(vec3<f32>(c * 1.3, 8.0)) * 0.03;
+    let dune = (1.0 - abs(noise3(vec3<f32>(c * 0.45, 7.0)) * 2.0 - 1.0)) * 0.13 + noise3(vec3<f32>(c * 1.3, 8.0)) * 0.04;
     return vec2<f32>(ripple + dune, mix(0.5, h, fade));
 }
 
@@ -194,6 +198,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let gp = p / grain_size;
     let gn = vec3<f32>(noise3(gp), noise3(gp + 17.3), noise3(gp + 41.9)) - 0.5;
     n = normalize(n + (gn - dot(gn, n) * n) * 0.55 * grain * grain_fade);
+    // Grain clumps a few grains across: they keep the surface granular after single grains
+    // drop below the pixel.
+    let clump_size = 0.016;
+    let clump_fade = 1.0 - smoothstep(0.4, 1.0, fw / clump_size);
+    let clump = noise3(p / clump_size + 9.1);
 
     // Colour: warm desert sand, wind-sorted paler on the crests and darker in the troughs,
     // drifting tint over metres, sprinkled with dark and pale grains.
@@ -205,7 +214,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let pale = smoothstep(0.2, 0.14, spk) * grain_fade;
     albedo = mix(albedo, vec3<f32>(0.09, 0.08, 0.07), dark * 0.6 * grain);
     albedo = mix(albedo, vec3<f32>(0.66, 0.6, 0.5), pale * 0.5 * grain);
-    albedo *= 0.8 + 0.26 * crest;
+    albedo *= mix(1.0, 0.72 + 0.56 * clump, clump_fade * grain);
+    // Wind-sorted: pale, warm crests; troughs darker and a little cooler.
+    albedo *= mix(vec3<f32>(0.84, 0.86, 0.92), vec3<f32>(1.08, 1.05, 1.0), crest);
 
     let view = normalize(scene.eye_time.xyz - in.world);
     let l = scene.dir_direction.xyz;
@@ -221,12 +232,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let hv = normalize(view + l);
     let sheen = pow(max(dot(n_smooth, hv), 0.0), 40.0) * (0.04 + 0.5 * pow(1.0 - max(dot(hv, view), 0.0), 5.0));
     col += scene.dir_color.rgb * shadow * sheen * 0.6;
+    // Crest sheen: the sharp, wind-polished crests catch the light toward grazing angles.
+    let crest_line = pow(saturate(crest), 6.0) * (0.15 + pow(1.0 - nv, 3.0));
+    col += (scene.dir_color.rgb * shadow * saturate(ndl + 0.3) + scene.ambient.rgb) * albedo * crest_line * 0.35;
 
     // Glints: a few grains are tiny mirrors. One per cell at most, each a dot no smaller
     // than a pixel; when cells shrink below a few pixels they fade into the sheen above.
-    let cs = 0.006;
+    // The cell grows in octaves with the pixel footprint, so glints stay as dense in world
+    // space at any distance; a cell twice the size flashes as often per area.
+    let lvl = max(ceil(log2(fw / (0.006 * 0.3))), 0.0);
+    let cs = 0.006 * exp2(lvl);
     let cell = floor(p / cs);
-    let r = hash3(cell + 0.5);
+    let r = hash3(cell + 0.5 + lvl * 101.0);
     let centre = (cell + 0.2 + 0.6 * r) * cs;
     let rad = max(cs * 0.12, fw * 0.7);
     var off = p - centre;
@@ -235,9 +252,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let gr = hash3(cell + 7.5);
     let gnorm = normalize(n_smooth + (gr - 0.5) * 1.4);
     let facet = smoothstep(0.95, 0.99, dot(gnorm, hv));
-    let chosen = step(fract(r.x * 11.3), 0.25);
-    let glint_fade = 1.0 - smoothstep(0.25, 0.6, fw / cs);
-    let glint = dot_mask * facet * chosen * glint_fade * (cs * 0.12 / rad);
+    let chosen = step(fract(r.x * 11.3), min(0.25 * exp2(2.0 * lvl), 1.0));
+    let glint_fade = 1.0 - smoothstep(0.25, 0.6, fw / 0.006) * 0.5;
+    let glint = dot_mask * facet * chosen * glint_fade * min(cs * 0.12 / rad, 1.0);
     col += vec3<f32>(8.0, 7.5, 6.5) * scene.dir_color.rgb * shadow * glint * sparkle * step(0.0, ndl);
     col += scene.dir_color.rgb * shadow * sparkle * 0.08 * (1.0 - glint_fade) * pow(max(dot(n_smooth, hv), 0.0), 8.0) * 0.3;
 

@@ -1,12 +1,16 @@
 // Rock: a solid block of weathered stone, carved in world space so sphere and cube show no
-// seams. A 3D cellular field splits the mass into fracture facets: each facet tilts its own
-// plane, its edges are rounded by erosion and some of the borders open into dark cracks.
-// Sediment strata run through the stone at a dip, bent by domain warp; harder layers stand
-// proud and the softer ones erode into grooves, each with its own buff/grey tone. A height
-// field (warped strata, ridged chunks, grain) gives the normal by a 4-tap tetrahedral
-// gradient and drives cavity occlusion. Quartz and mica flecks glint in the grain; lichen
-// rosettes (grey-green and orange) and moss settle on up-facing faces and in hollows; the
-// underside is damper and darker. Detail fades with the pixel footprint so it never shimmers.
+// seams. A 3D cellular field splits the mass into large blocks, each tilting its own plane;
+// a smooth voronoi adds 5-20 cm fracture facets with narrow creases between them. Some
+// block borders open into cracks: grooves whose width swells and pinches along the crack,
+// with walls shaded by an analytic slope (the up-facing lip catches the light) and a floor
+// darkened by grime and occlusion, never black. Sediment strata run through the stone at a
+// dip, bent by domain warp; harder layers stand proud and the softer ones erode into
+// grooves, each with its own buff/grey tone. A height field (warped strata, ridged chunks,
+// grain) gives the normal by a 4-tap tetrahedral gradient and drives cavity occlusion.
+// Quartz and mica flecks speckle the grain; lichen rosettes (grey-green and orange, many
+// small and a few big, raised a little at the margin) settle mostly on up-facing stone,
+// moss in hollows; the underside is damper and darker. Detail fades with the pixel
+// footprint so it never shimmers.
 // params: x = scale, y = strata, z = lichen, w = roughness.
 
 // Integer PCG hash on the float's bits, and value noise and fbm on it.
@@ -140,6 +144,9 @@ struct Cells {
     border: f32,
     crack: f32,
     id: vec3<f32>,
+    // Unit direction across the nearest border, towards the neighbour; -dir is the
+    // gradient of `border`.
+    dir: vec3<f32>,
 };
 
 fn cells(p: vec3<f32>) -> Cells {
@@ -165,6 +172,7 @@ fn cells(p: vec3<f32>) -> Cells {
     // Second pass: true distance to the border with each neighbour (iq's voronoi lines).
     var border = 1e9;
     var other = vec3<f32>(0.0);
+    var dir = vec3<f32>(0.0, 1.0, 0.0);
     for (var z = -1; z <= 1; z++) {
         for (var y = -1; y <= 1; y++) {
             for (var x = -1; x <= 1; x++) {
@@ -176,6 +184,7 @@ fn cells(p: vec3<f32>) -> Cells {
                     if d < border {
                         border = d;
                         other = ip + c;
+                        dir = normalize(dr);
                     }
                 }
             }
@@ -184,7 +193,29 @@ fn cells(p: vec3<f32>) -> Cells {
     let id = ip + mc;
     // Only some borders open: the pair's hash decides, symmetric in the two cells.
     let pair = hash3(min(id, other) * 1.31 + max(id, other) * 0.77 + vec3<f32>(9.0)).x;
-    return Cells(border, smoothstep(0.62, 0.7, pair), id);
+    return Cells(border, smoothstep(0.62, 0.7, pair), id, dir);
+}
+
+// Mid-scale fracture facets: each cell of a smooth voronoi carries its own plane tilt;
+// exponential weights keep a narrow, slightly rounded crease where planes meet (iq's
+// smooth voronoi applied to a tilt vector instead of the distance).
+fn facet_tilt(p: vec3<f32>) -> vec3<f32> {
+    let ip = floor(p);
+    let fp = fract(p);
+    var sum = vec3<f32>(0.0);
+    var wsum = 0.0;
+    for (var z = -1; z <= 1; z++) {
+        for (var y = -1; y <= 1; y++) {
+            for (var x = -1; x <= 1; x++) {
+                let c = vec3<f32>(f32(x), f32(y), f32(z));
+                let hc = hash3(ip + c + vec3<f32>(23.0));
+                let w = exp(-14.0 * length(c + hc - fp));
+                sum += w * (fract(hc * 7.31) - 0.5);
+                wsum += w;
+            }
+        }
+    }
+    return sum / wsum;
 }
 
 // Scattered spores: the nearest rosette by its edge. rel = offset from its centre,
@@ -206,7 +237,8 @@ fn rosettes(p: vec3<f32>) -> Rosette {
                 let c = vec3<f32>(f32(x), f32(y), f32(z));
                 let hc = hash3(ip + c + vec3<f32>(41.0));
                 let rel = fp - c - hc;
-                let r = 0.15 + 0.4 * hc.x * hc.y;
+                // Power-law sizes: many small rosettes, a few big ones.
+                let r = 0.04 + 0.45 * hc.x * hc.x * hc.x * hc.x;
                 // The nearest edge wins, not the nearest centre, so rosettes overlap well.
                 let d = length(rel) - r;
                 if d < best_d {
@@ -219,29 +251,29 @@ fn rosettes(p: vec3<f32>) -> Rosette {
     return best;
 }
 
-// Lichen cover from one rosette field: x = cover, y = growing rim (0..1), z = species,
-// w = edge line. `grow` (0..1) scales the rosettes; lobes bend the margin.
-fn lichen_layer(ros: Rosette, grow: f32, fw: f32, seed: f32) -> vec4<f32> {
+// Lichen cover from one rosette field: cover, growing rim (0..1), species, and the slope of
+// the crust (a thin raised disc, in rosette units). `grow` (0..1) scales the rosettes;
+// lobes bend the margin.
+struct Lichen {
+    cover: f32,
+    rim: f32,
+    kind: f32,
+    slope: vec3<f32>,
+};
+
+fn lichen_layer(ros: Rosette, grow: f32, fw: f32, seed: f32) -> Lichen {
     let r = ros.r * grow;
     let dir = ros.rel / max(length(ros.rel), 1e-4);
     let lobes = noise3(dir * 2.2 + vec3<f32>(ros.kind * 97.0 + seed)) - 0.5;
     let d = length(ros.rel) - r * (1.0 + 0.6 * lobes);
-    let cover = (1.0 - smoothstep(-fw, fw, d)) * step(0.03, r);
+    let alive = step(0.03, r);
+    let cover = (1.0 - smoothstep(-fw, fw, d)) * alive;
     let rim = 1.0 - smoothstep(0.0, 0.1 + 0.2 * r, -d);
-    let edge = (1.0 - smoothstep(0.0, fw * 2.0 + 0.02, abs(d))) * step(0.03, r);
-    return vec4<f32>(cover, rim, ros.kind, edge);
-}
-
-// Tilts `n` by the world-space gradient of the height `h` (world units), found from its
-// screen-space derivatives (Mikkelsen's surface gradient). Uniform control flow only.
-fn deriv_bump(n: vec3<f32>, world: vec3<f32>, h: f32) -> vec3<f32> {
-    let dx = dpdx(world);
-    let dy = dpdy(world);
-    let r1 = cross(dy, n);
-    let r2 = cross(n, dx);
-    let det = dot(dx, r1);
-    let grad = (dpdx(h) * r1 + dpdy(h) * r2) / select(det, 1e-8, abs(det) < 1e-12);
-    return normalize(n - grad);
+    // Thickness rises over a short band inside the margin: its slope points outward.
+    let band = 0.04 + fw;
+    let t = clamp(-d / band, 0.0, 1.0);
+    let slope = dir * (-6.0 * t * (1.0 - t) / band) * 0.006 * alive;
+    return Lichen(cover, rim, ros.kind, slope);
 }
 
 // A pale overcast sky with the sun, for reflections.
@@ -289,23 +321,41 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let round_edge = smoothstep(0.0, max(0.012, 2.0 * fw), border);
     let tilt = (seed - 0.5) * (0.35 + 0.4 * rough) * round_edge;
 
-    // Cracks: thin dark gaps, sharper when close, fading where under a pixel.
-    // Cracks taper out along their length instead of closing into a honeycomb.
+    // Cracks: grooves cut along some cell borders. The width swells and pinches along the
+    // crack and it tapers out at the ends instead of closing into a honeycomb. Profile: a
+    // rounded V, depth growing with width; its slope comes analytically from the border
+    // direction, so the walls shade and the up-facing lip catches the light.
     let crack_len = smoothstep(0.35, 0.55, noise3(p * 1.4 + 50.0));
-    let crack_w = (0.002 + 0.005 * noise3(p * 4.0)) * crack_len;
-    let crack_fw = fwidth(border) + 1e-4;
-    let crack = cell.crack * crack_len * (1.0 - smoothstep(crack_w - crack_fw, crack_w + crack_fw, border));
-    // The crack's walls: a narrow V-groove around it.
-    let groove = cell.crack * crack_len * (1.0 - smoothstep(0.0, 0.03, border));
+    let crack_on = cell.crack * crack_len;
+    let crack_w = (0.006 + 0.04 * noise3(p * 3.0 + 9.0)) * crack_len + 1e-4;
+    let ct = clamp(border / crack_w, 0.0, 1.0);
+    // Darkening is drawn at least a pixel wide and fades in strength instead (AA).
+    let cfw = fwidth(border) + 1e-4;
+    let ca = clamp(border / max(crack_w, cfw), 0.0, 1.0);
+    let crack = crack_on * (1.0 - ca) * (1.0 - ca) * min(crack_w / cfw, 1.0);
+    let crack_depth = crack_w * 0.9;
+    // Sub-pixel cracks keep their darkening but lose their slope (it would alias).
+    let crack_sharp = clamp(crack_w / (fw * 1.5), 0.0, 1.0);
+    let crack_g = -cell.dir * (2.0 * crack_depth * (1.0 - ct) / crack_w) * crack_on * step(ct, 0.999) * crack_sharp;
+    // Wider shade around the crack: a little occlusion spilling onto the stone.
+    let groove = crack_on * (1.0 - smoothstep(0.0, crack_w * 3.0 + 0.01, border));
 
-    // Height field normal (surface gradient bump), plus facet tilt and crack walls.
+    // Mid-scale fracture facets (5-20 cm), gone once they shrink under a few pixels.
+    let facet = facet_tilt(p * 6.0 + warp * 0.5) * (0.8 + 0.6 * rough) * (1.0 - smoothstep(0.1, 0.3, fw * 6.0));
+
+    // Height field normal (surface gradient bump), plus facet tilts, crack walls and the
+    // lichen crust.
     let e = clamp(fw * 0.7, 0.004, 0.05);
     let g = height_grad(p, e, fw, strata, rough);
-    let n_tilted = normalize(n_geo + tilt - dot(tilt, n_geo) * n_geo);
-    let n_meso = normalize(n_tilted - (g - dot(g, n_tilted) * n_tilted));
-    // Grain: one noise lookup, its slope from screen derivatives, gone before it aliases.
-    let grain_amp = 0.0035 * (0.3 + rough) * (1.0 - smoothstep(0.25, 0.5, fw * 85.0));
-    let n = deriv_bump(n_meso, in.world, (noise3(p * 85.0) - 0.5) * grain_amp / (scale * 1.6));
+    let colony = fbm3(p * 1.1 + 70.0) + 0.5 * n_geo.y - 0.1 + lichen_amt * 0.7 - 0.72;
+    let grow = smoothstep(0.0, 0.2, colony);
+    let big = lichen_layer(rosettes(p * 4.0 + warp * 0.6), grow, fw * 4.0 + 1e-4, 0.0);
+    let small = lichen_layer(rosettes(p * 11.0 + 7.0), grow * 1.3, fw * 11.0 + 1e-4, 50.0);
+    let lich_on = step(0.001, lichen_amt);
+    let lich_g = (big.slope * 4.0 + small.slope * 11.0) * lich_on;
+    let gt = g + crack_g + lich_g;
+    let n_tilted = normalize(n_geo + tilt + facet - dot(tilt + facet, n_geo) * n_geo);
+    let n = normalize(n_tilted - (gt - dot(gt, n_tilted) * n_tilted));
     let h = height(p, fw, strata, rough);
 
     // Specular anti-aliasing: bumpy normals within a pixel widen the lobe.
@@ -336,7 +386,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let fl = noise3(p * 55.0);
     let fl2 = noise3(ROT * p * 40.0 + 13.0);
     albedo = mix(albedo, vec3<f32>(0.48, 0.46, 0.43), smoothstep(0.8, 0.88, fl) * grain_fade * 0.35);
-    albedo = mix(albedo, vec3<f32>(0.05, 0.05, 0.055), smoothstep(0.83, 0.9, fl2) * grain_fade * 0.35);
+    albedo = mix(albedo, vec3<f32>(0.08, 0.075, 0.07), smoothstep(0.83, 0.9, fl2) * grain_fade * 0.25);
     // Fine laminations inside each layer.
     albedo *= 1.0 - 0.08 * strata * sin(s * 31.4) * (1.0 - smoothstep(0.03, 0.08, s_fw));
     // Mid-scale mottling.
@@ -346,7 +396,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let cav = clamp(-h * 7.0, 0.0, 1.0);
     let crest = clamp(h * 8.0, 0.0, 1.0);
     albedo *= 0.85 + 0.25 * crest;
-    var ao = (1.0 - 0.45 * cav) * (1.0 - 0.55 * groove);
+    var ao = (1.0 - 0.45 * cav) * (1.0 - 0.3 * groove);
 
     // Exposure: tops bleached, undersides damp and dark.
     let up = n_geo.y;
@@ -361,37 +411,31 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Moss: in hollows, cracks and on the tops, soft and fuzzy.
     let moss_n = fbm3(p * 2.2 + 5.0);
     let moss_tuft = fbm_aa(p * 40.0, fw * 40.0, 2);
-    let moss = smoothstep(0.7, 0.8, moss_n + 0.35 * cav + 0.15 * groove + 0.1 * up + 0.12 * lichen_amt + moss_tuft * 0.2) * smoothstep(0.0, 0.3, lichen_amt);
+    let moss = smoothstep(0.7, 0.8, moss_n + 0.35 * cav + 0.05 * groove + 0.1 * up + 0.12 * lichen_amt + moss_tuft * 0.2) * smoothstep(0.0, 0.3, lichen_amt);
     let moss_col = vec3<f32>(0.06, 0.085, 0.03) * (1.0 + 1.6 * moss_tuft) * (0.85 + 0.3 * moss_n);
 
-    // Lichen: rosettes of crust on up- and side-facing stone, grey-green and orange.
-    // Colonies favour up- and side-facing stone; inside them, round rosettes grow from
-    // scattered spores, each with a pale growing rim and an older, darker centre.
-    let colony = fbm3(p * 1.1 + 70.0) + 0.25 * up + lichen_amt * 0.7 - 0.72;
-    let grow = smoothstep(0.0, 0.2, colony);
-    let big = lichen_layer(rosettes(p * 4.0 + warp * 0.6), grow, fw * 4.0 + 1e-4, 0.0);
-    let small = lichen_layer(rosettes(p * 11.0 + 7.0), grow * 1.3, fw * 11.0 + 1e-4, 50.0);
-    let lich = max(big.x, small.x) * (1.0 - moss) * step(0.001, lichen_amt);
-    let ring = select(small.y, big.y, big.x > small.x);
-    let orange = step(0.9, select(small.z, big.z, big.x > small.x));
-    var lich_col = mix(vec3<f32>(0.36, 0.38, 0.29), vec3<f32>(0.42, 0.2, 0.05), orange);
+    // Lichen: rosettes of crust (grey-green and orange) in colonies that favour up-facing
+    // stone and thin out on steep faces; each has a pale growing rim and an older, darker
+    // centre, and its raised margin shades through the normal.
+    let lich = max(big.cover, small.cover) * (1.0 - moss) * lich_on;
+    let ring = select(small.rim, big.rim, big.cover > small.cover);
+    let orange = step(0.9, select(small.kind, big.kind, big.cover > small.cover));
+    var lich_col = mix(vec3<f32>(0.3, 0.32, 0.25), vec3<f32>(0.4, 0.2, 0.06), orange);
     // The older centre greys and darkens; the growing rim stays bright.
     lich_col = mix(lich_col * vec3<f32>(0.7, 0.72, 0.68), lich_col, 0.5 + 0.5 * ring);
     // Crust texture: tiny lobes, faded with the footprint.
     lich_col *= 0.85 + 0.35 * fbm_aa(p * 70.0, fw * 70.0, 2);
-    // The crust's edge lifts a little and casts a thin dark line.
-    let lich_rim = max(big.w, small.w);
-    albedo = mix(albedo, lich_col, lich);
-    albedo *= 1.0 - 0.2 * lich_rim * step(0.001, lichen_amt) * (1.0 - lich);
+    // A thin crust: the older centre lets some of the stone show through.
+    albedo = mix(albedo, lich_col, lich * (0.65 + 0.35 * ring));
     albedo = mix(albedo, moss_col, moss);
 
-    // Cracks are dark but not black: the occlusion does the rest.
-    albedo = mix(albedo, albedo * 0.25, crack);
-    ao *= 1.0 - 0.6 * crack;
+    // Crack floors: grime darkens the albedo to half at most, occlusion does the rest.
+    albedo *= 1.0 - 0.5 * crack;
+    ao *= 1.0 - 0.35 * crack;
 
     // Roughness: weather-polished facets, crusty lichen, velvet moss, dry dust in cracks.
     var r = mix(0.55, 0.92, rough) + 0.08 * (seed.z - 0.5) + 0.1 * cav;
-    r = mix(r, 0.95, lich);
+    r = mix(r, 0.97, lich);
     r = mix(r, 1.0, max(moss, crack));
     r = clamp(r, 0.05, 1.0);
     let a = sqrt(r * r * r * r + min(2.0 * kappa * kappa, 0.18));

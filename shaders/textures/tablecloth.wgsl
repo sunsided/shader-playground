@@ -1,12 +1,14 @@
 // Tablecloth: woven gingham, modelled thread by thread. In a plain weave each warp
 // thread (running along v) passes over one weft thread and under the next; every visible
-// thread is a rounded yarn arching over its crossing, with a twisted-fibre texture, slubs
-// and per-thread shade, sunk into dark gaps between threads. Gingham comes from the dye:
-// warp threads are dyed in every other band across, weft threads in every other band
-// down, so crossings of a dyed and an undyed band show a woven half tone. The thread
-// relief bends the normal; up close the cloth has a soft fibre sheen, and from afar the
-// weave fades into its average colour instead of shimmering. Wrinkles fold the whole.
-// params: x = checks per side, y = dye hue, z = weave relief, w = wrinkles.
+// thread is a rounded yarn arching over its crossing, with slubs and per-thread shade,
+// sunk into shaded (never black) gaps. About 32 threads make one check. Gingham comes
+// from the dye: warp threads are dyed in every other band across, weft threads in every
+// other band down, so crossings of a dyed and an undyed band show a woven half tone. The
+// yarn relief is a micro normal that fades, with the per-thread colour, into the
+// box-filtered average of the check pattern once a thread nears a pixel, so the checks
+// read first and nothing shimmers. Broad soft drapes fold the cloth and shade their
+// troughs; a Charlie-style fibre sheen and grazing fuzz give the cotton its softness.
+// params: x = checks per side, y = dye hue, z = weave relief, w = folds.
 
 // Integer PCG hash on the float's bits, and value noise and fbm on it.
 fn pcg3d(v0: vec3<u32>) -> vec3<u32> {
@@ -71,7 +73,7 @@ fn facing(n: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
 }
 
 /// Threads per gingham band.
-const THREADS: f32 = 12.0;
+const THREADS: f32 = 32.0;
 const PI: f32 = 3.14159265;
 
 fn dye(hue: f32) -> vec3<f32> {
@@ -79,12 +81,22 @@ fn dye(hue: f32) -> vec3<f32> {
     return c * c * 0.72;
 }
 
-// Soft drapes plus a few sharper creases, as a height over uv.
-fn wrinkles(uv: vec2<f32>) -> f32 {
-    let soft = fbm3(vec3<f32>(uv * 2.2, 1.0));
-    let bend = fbm3(vec3<f32>(uv * 1.3, 7.0)) * 4.0;
-    let crease = pow(1.0 - abs(sin(uv.x * 5.0 + uv.y * 2.0 + bend)), 6.0);
-    return soft * 0.8 + crease * 0.25;
+/// Integral of the "dyed" square wave (dyed on even bands), for box filtering.
+fn stripe_integral(x: f32) -> f32 {
+    return floor(x * 0.5) + min(fract(x * 0.5) * 2.0, 1.0);
+}
+
+/// Fraction of a `w` wide box around `x` that falls on dyed bands.
+fn stripe(x: f32, w: f32) -> f32 {
+    let h = max(w, 1e-4) * 0.5;
+    return (stripe_integral(x + h) - stripe_integral(x - h)) / (2.0 * h);
+}
+
+// Broad drapes: a few long, gently curved swells plus a soft lumpy fbm, as a height over uv.
+fn drapes(uv: vec2<f32>) -> f32 {
+    let bend = fbm3(vec3<f32>(uv * 1.1, 7.0)) * 2.5;
+    let swell = sin(uv.x * 7.0 + uv.y * 2.5 + bend) * 0.5 + sin(uv.x * 3.1 - uv.y * 5.3 + bend * 0.7) * 0.35;
+    return swell * 0.6 + fbm3(vec3<f32>(uv * 2.0, 1.0)) * 0.8;
 }
 
 @fragment
@@ -93,7 +105,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let thread = q * THREADS;
     // How many threads one pixel covers: fade the weave out before it aliases.
     let footprint = max(length(dpdx(thread)), length(dpdy(thread)));
-    let detail = 1.0 - smoothstep(0.3, 0.75, footprint);
+    let detail = 1.0 - smoothstep(0.15, 0.45, footprint);
+    let qw = vec2<f32>(length(vec2<f32>(dpdx(q.x), dpdy(q.x))), length(vec2<f32>(dpdx(q.y), dpdy(q.y))));
 
     let cell = floor(thread);
     let f = fract(thread);
@@ -103,48 +116,58 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let along = select(f.x, f.y, warp_on_top);
     let x = across * 2.0 - 1.0;
     let profile = sqrt(max(1.0 - x * x, 0.0));
-    let arch = 0.65 + 0.35 * sin(along * PI);
+    let arch = 0.6 + 0.4 * sin(along * PI);
 
     let thread_index = select(cell.y, cell.x, warp_on_top);
     let shade = hash3(vec3<f32>(thread_index, select(1.0, 2.0, warp_on_top), 5.0));
     let length_pos = select(thread.x, thread.y, warp_on_top);
-    let slub = noise3(vec3<f32>(thread_index * 7.13, length_pos * 0.12, select(3.0, 9.0, warp_on_top)));
-    let twist = 0.86 + 0.14 * sin((along * 2.0 + across) * 6.28318 * 1.5);
+    let slub = noise3(vec3<f32>(thread_index * 7.13, length_pos * 0.08, select(3.0, 9.0, warp_on_top)));
 
-    // Slope of the yarn surface: across its round profile and along its arch.
-    let s_across = -x / max(profile, 0.2) * arch * 0.35;
-    let s_along = profile * 0.35 * PI * cos(along * PI) * 0.35;
+    // Slope of the yarn surface (per thread unit): across its round profile, along its arch.
+    let s_across = -x / max(profile, 0.25) * arch * 0.4;
+    let s_along = profile * 0.4 * PI * cos(along * PI) * 0.4;
     let weave_slope = select(vec2<f32>(s_along, s_across), vec2<f32>(s_across, s_along), warp_on_top);
 
     let band = vec2<i32>(floor(q));
     let warp_dyed = (band.x & 1) == 0;
     let weft_dyed = (band.y & 1) == 0;
-    let white = vec3<f32>(0.88, 0.86, 0.82);
+    let white = vec3<f32>(0.86, 0.85, 0.82);
     let colour = dye(in.params.y);
     let dyed = select(weft_dyed, warp_dyed, warp_on_top);
-    let yarn = select(white, colour, dyed) * (0.9 + 0.12 * shade.x) * (0.9 + 0.2 * slub);
-    let occlusion = mix(0.35, 1.0, profile * arch);
-    let woven = yarn * twist * occlusion;
-    let far = mix(white, colour, (f32(warp_dyed) + f32(weft_dyed)) * 0.5) * 0.8;
-    let albedo = mix(far, woven, detail);
+    let yarn = select(white, colour, dyed) * (0.92 + 0.1 * shade.x) * (0.9 + 0.16 * slub);
+    // Gaps between threads: shaded, light still reaches in.
+    let occlusion = mix(0.5, 1.0, profile * arch);
+    let woven = yarn * occlusion;
+    // From afar: box-filtered gingham, mean thread shade included.
+    let mix_dyed = (stripe(q.x, qw.x) + stripe(q.y, qw.y)) * 0.5;
+    let far = mix(white, colour, mix_dyed) * 0.9;
+    // Fibres bleed into their neighbours, so the crossings never read as a hard chequer.
+    let albedo = mix(far, mix(far, woven, 0.6), detail);
 
-    // Wrinkles: slope from the height's differences, valleys a little darker.
-    let e = 0.004;
-    let w0 = wrinkles(in.uv);
-    let fold_slope = vec2<f32>(wrinkles(in.uv + vec2<f32>(e, 0.0)) - w0, wrinkles(in.uv + vec2<f32>(0.0, e)) - w0) / e;
-    let slope = weave_slope * in.params.z * detail + fold_slope * in.params.w * 0.15;
+    // Drapes: slope from the height's differences; troughs a little darker.
+    let e = 0.01;
+    let w0 = drapes(in.uv);
+    let fold_slope = vec2<f32>(drapes(in.uv + vec2<f32>(e, 0.0)) - w0, drapes(in.uv + vec2<f32>(0.0, e)) - w0) / e;
+    let slope = weave_slope * in.params.z * detail + fold_slope * in.params.w * 0.6;
 
     let n_geo = facing(in.normal, in.world);
     let n = bump_normal(n_geo, in.world, in.uv, slope);
     let view = normalize(scene.eye_time.xyz - in.world);
     let light = scene_light(in.world, n);
 
-    // Fibres catch light at grazing angles (sheen), and the yarn crowns glint faintly.
-    let nv = max(dot(n, view), 0.0);
-    let sheen = pow(1.0 - nv, 4.0) * 0.45 * (0.5 + 0.5 * albedo);
-    let half_vec = normalize(view + scene.dir_direction.xyz);
-    let glint = pow(max(dot(n, half_vec), 0.0), 40.0) * 0.08 * detail * profile;
-    let valley = 0.85 + 0.15 * smoothstep(0.2, 0.7, w0);
-    let col = (albedo * valley + sheen) * light + vec3<f32>(glint);
+    // Charlie-style sheen (fibres lit near grazing), and a fuzz rim from the ambient.
+    let l = scene.dir_direction.xyz;
+    let h = normalize(view + l);
+    let nv = max(dot(n, view), 1e-3);
+    let nl = max(dot(n, l), 0.0);
+    let nh = dot(n, h);
+    let inv_r = 1.0 / 0.45;
+    let d_sheen = (2.0 + inv_r) * pow(max(1.0 - nh * nh, 0.0), 0.5 * inv_r) / (2.0 * PI);
+    let v_sheen = 1.0 / (4.0 * (nl + nv - nl * nv) + 1e-3);
+    let sheen_col = mix(vec3<f32>(0.6), albedo * 1.4, 0.5);
+    let sheen = sheen_col * d_sheen * v_sheen * nl * scene.dir_color.rgb * 0.5;
+    let fuzz = sheen_col * pow(1.0 - nv, 3.0) * 0.25 * light;
+    let trough = mix(1.0, 0.55 + 0.45 * smoothstep(-0.4, 0.8, w0), in.params.w);
+    let col = albedo * light * trough + sheen + fuzz;
     return vec4<f32>(col, 1.0);
 }
